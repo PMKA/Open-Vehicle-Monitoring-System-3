@@ -534,19 +534,48 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
             }
         }
     }
-}
 
-// ---------------------------------------------------------------------------
-// Vehicle commands
-// ---------------------------------------------------------------------------
-
-OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandLock(const char* pin) {
-    if (!PinCheck(pin)) {
-        ESP_LOGW(TAG, "CommandLock: PIN check failed");
-        return Fail;
+    // Periodic KCAN wake for passive metric refresh (SoC, range, temps, odometer, etc.).
+    // ECUs broadcast their state on wakeup; the existing passive decoders in
+    // IncomingFrameCan3 pick up the frames without any extra polling code.
+    //
+    // Config: xvg.refresh-interval (seconds, 0 = disabled, recommended minimum 3600).
+    // Guards:
+    //   - OEM OCU must be absent (oem_ocu_present) — arbitration collision risk.
+    //   - OCU session must not already be active — don't interrupt a clima command.
+    //   - 12V must be above 12.1V if measured — skip wake on a low battery.
+    //   - Bus must be idle — if ECUs are already awake there is nothing to trigger.
+    //
+    // Counter increments every second regardless; resets to 0 after each wake attempt
+    // (whether or not guards passed) so the interval is always relative to the last
+    // opportunity, not the last successful wake.
+    {
+        int refresh_interval = MyConfig.GetParamValueInt("xvg", "refresh-interval", 0);
+        if (refresh_interval > 0) {
+            if (bus_alive || m_ocu_active) {
+                // Bus active or OCU session in progress — hold counter, don't count
+                // up while we're already awake.
+            } else {
+                if (m_refresh_secs < 0xFFFF) m_refresh_secs++;
+            }
+            if (m_refresh_secs >= (uint16_t)refresh_interval) {
+                m_refresh_secs = 0;
+                float v12 = StandardMetrics.ms_v_bat_12v_voltage->AsFloat();
+                bool v12_ok = (v12 < 0.1f) || (v12 >= 12.1f);  // 0.0 = unmeasured, allow
+                if (oem_ocu_present) {
+                    ESP_LOGD(TAG, "Refresh: skipping — OEM OCU active");
+                } else if (!v12_ok) {
+                    ESP_LOGW(TAG, "Refresh: skipping — 12V battery low (%.1fV)", v12);
+                } else {
+                    ESP_LOGI(TAG, "Refresh: waking KCAN for metric update (interval=%ds, 12V=%.1fV)",
+                             refresh_interval, v12);
+                    WakeKcanBus();
+                }
+            }
+        } else {
+            m_refresh_secs = 0;  // keep counter reset while disabled
+        }
     }
-    m_lock_requested = true;
-    return Success;
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandUnlock(const char* pin) {
@@ -555,6 +584,15 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandUnlock(const char* pin
         return Fail;
     }
     m_unlock_requested = true;
+    return Success;
+}
+
+OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandLock(const char* pin) {
+    if (!PinCheck(pin)) {
+        ESP_LOGW(TAG, "CommandLock: PIN check failed");
+        return Fail;
+    }
+    m_lock_requested = true;
     return Success;
 }
 

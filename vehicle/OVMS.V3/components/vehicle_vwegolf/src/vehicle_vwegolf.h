@@ -133,6 +133,11 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     bool m_clima_pending_enable = false;
     uint32_t m_clima_pending_tick = 0;
 
+    // Seconds elapsed since the last KCAN refresh wake (or module start). Counts up in
+    // Ticker1 whenever the bus is idle and the OCU is not active. Compared against
+    // xvg.refresh-interval (seconds, 0 = disabled). Reset to 0 after each wake.
+    uint16_t m_refresh_secs = 0;
+
     bool m_mirror_fold_in_requested = false;
     bool m_horn_requested = false;
     bool m_indicators_requested = false;

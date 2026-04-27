@@ -128,6 +128,7 @@ using OvmsMetricString = OvmsMetric<std::string>;
 struct StandardMetricsType {
     // Battery
     OvmsMetricFloat*  ms_v_bat_soc             = new OvmsMetricFloat("ms_v_bat_soc");
+    OvmsMetricFloat*  ms_v_bat_12v_voltage      = new OvmsMetricFloat("ms_v_bat_12v_voltage");
     OvmsMetricFloat*  ms_v_bat_voltage          = new OvmsMetricFloat("ms_v_bat_voltage");
     OvmsMetricFloat*  ms_v_bat_current          = new OvmsMetricFloat("ms_v_bat_current");
     OvmsMetricFloat*  ms_v_bat_power            = new OvmsMetricFloat("ms_v_bat_power");
