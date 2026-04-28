@@ -32,6 +32,9 @@
 #include "ovms_log.h"
 #include "ovms_metrics.h"
 #include "vehicle.h"
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
+#include "ovms_webserver.h"
+#endif
 
 // Poll states — index matches the timing array in poll_pid_t entries.
 #define VWEGOLF_OFF 0       // All systems sleeping
@@ -81,6 +84,12 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void SendNmAlive();
     void WakeKcanBus();
     vehicle_command_t SendClimaBapBurst(bool enable);
+
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
+    void WebInit();
+    void WebDeInit();
+    static void WebCfgFeatures(PageEntry_t& p, PageContext_t& c);
+#endif
 
  protected:
     void Ticker1(uint32_t ticker) override;

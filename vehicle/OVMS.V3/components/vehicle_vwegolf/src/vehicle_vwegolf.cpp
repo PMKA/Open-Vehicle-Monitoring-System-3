@@ -67,9 +67,16 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
 
     cmd_xvg->RegisterCommand("fold_mirrors", "Fold mirrors in",
                              [this](...) { CommandMirrorFoldIn(); });
+
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
+    WebInit();
+#endif
 }
 
 OvmsVehicleVWeGolf::~OvmsVehicleVWeGolf() {
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
+    WebDeInit();
+#endif
     MyCommandApp.UnregisterCommand("xvg");
     ESP_LOGI(TAG, "Stop vehicle module: VW e-Golf");
 }
@@ -552,9 +559,10 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     {
         int refresh_interval = MyConfig.GetParamValueInt("xvg", "refresh-interval", 0);
         if (refresh_interval > 0) {
-            if (bus_alive || m_ocu_active) {
-                // Bus active or OCU session in progress — hold counter, don't count
-                // up while we're already awake.
+            if (bus_alive || m_ocu_active
+                || StandardMetrics.ms_v_charge_inprogress->AsBool()) {
+                // Bus active, OCU session in progress, or charging in progress —
+                // hold counter. Don't count up while already awake or on charge.
             } else {
                 if (m_refresh_secs < 0xFFFF) m_refresh_secs++;
             }
@@ -562,8 +570,11 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
                 m_refresh_secs = 0;
                 float v12 = StandardMetrics.ms_v_bat_12v_voltage->AsFloat();
                 bool v12_ok = (v12 < 0.1f) || (v12 >= 12.1f);  // 0.0 = unmeasured, allow
+                bool charging = StandardMetrics.ms_v_charge_inprogress->AsBool();
                 if (oem_ocu_present) {
                     ESP_LOGD(TAG, "Refresh: skipping — OEM OCU active");
+                } else if (charging) {
+                    ESP_LOGD(TAG, "Refresh: skipping — charge in progress, NM reset would disrupt OBC");
                 } else if (!v12_ok) {
                     ESP_LOGW(TAG, "Refresh: skipping — 12V battery low (%.1fV)", v12);
                 } else {
