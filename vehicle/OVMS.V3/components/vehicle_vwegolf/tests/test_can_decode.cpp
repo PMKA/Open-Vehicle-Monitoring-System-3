@@ -318,6 +318,36 @@ void test_charge_0x594() {
 }
 
 // ---------------------------------------------------------------------------
+// 0x0569 — OBC AC inlet: line voltage and charge current
+// ---------------------------------------------------------------------------
+
+void test_ac_inlet_0x569() {
+    printf("\ntest_ac_inlet_0x569\n");
+
+    {
+        // Charging: d[1]=0x40 (active flag), d[4]=0xf8 (248V), d[5]=0x09 (9A)
+        auto* v = make_vehicle();
+        auto f = make_frame(0x569, {0x00, 0x40, 0x01, 0x02, 0xf8, 0x09, 0x00, 0x00});
+        v->IncomingFrameCan3(&f);
+        CHECK(near(StandardMetrics.ms_v_charge_voltage->AsFloat(), 248.0f), "AC voltage 248V");
+        CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 9.0f),   "AC current 9A");
+        CHECK(near(StandardMetrics.ms_v_charge_power->AsFloat(), 248.0f * 9.0f / 1000.0f), "AC power 2.232kW");
+        delete v;
+    }
+
+    {
+        // Idle (cable still plugged in): d[4]=0xf8 (248V), d[5]=0x00 (0A)
+        auto* v = make_vehicle();
+        auto f = make_frame(0x569, {0x00, 0x00, 0x01, 0x02, 0xf8, 0x00, 0x00, 0x00});
+        v->IncomingFrameCan3(&f);
+        CHECK(near(StandardMetrics.ms_v_charge_voltage->AsFloat(), 248.0f), "AC voltage 248V when idle");
+        CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 0.0f),   "AC current 0A when idle");
+        CHECK(near(StandardMetrics.ms_v_charge_power->AsFloat(), 0.0f),     "AC power 0kW when idle");
+        delete v;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 0x059E — BMS battery pack temperature
 // ---------------------------------------------------------------------------
 
@@ -614,6 +644,7 @@ int main() {
     test_trip_energy_0x2AF();
     test_locks_0x583();
     test_charge_0x594();
+    test_ac_inlet_0x569();
     test_bat_temp_0x59E();
     test_bat_capacity_0x5CA();
     test_clima_status_0x5EA();
