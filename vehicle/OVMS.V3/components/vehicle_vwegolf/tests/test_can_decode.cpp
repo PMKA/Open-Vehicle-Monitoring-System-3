@@ -611,6 +611,82 @@ void test_odo_0x6B7() {
 }
 
 // ---------------------------------------------------------------------------
+// 0x03C0 — ZAS/Klemme ignition state → v.e.on
+// ---------------------------------------------------------------------------
+
+void test_ignition_0x3C0() {
+    printf("\ntest_ignition_0x3C0\n");
+
+    {
+        // d[2]=0x03 (Ready/driving) → v.e.on=true
+        auto* v = make_vehicle();
+        auto f = make_frame(0x3C0, {0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00});
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_on->AsBool(), "0x3C0 d[2]=0x03: v.e.on=true");
+        delete v;
+    }
+
+    {
+        // d[2]=0x01 (shutdown ramp, ~13s after Park) → v.e.on stays true
+        auto* v = make_vehicle();
+        auto f = make_frame(0x3C0, {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00});
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_on->AsBool(), "0x3C0 d[2]=0x01: v.e.on=true (shutdown ramp)");
+        delete v;
+    }
+
+    {
+        // d[2]=0x00 (fully off) → v.e.on=false
+        auto* v = make_vehicle();
+        // Prime to true first so we verify the transition
+        StandardMetrics.ms_v_env_on->SetValue(true);
+        auto f = make_frame(0x3C0, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+        v->IncomingFrameCan3(&f);
+        CHECK(!StandardMetrics.ms_v_env_on->AsBool(), "0x3C0 d[2]=0x00: v.e.on=false");
+        delete v;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x06B7 park time — 17-bit decode: d[2][7:4]→bits[3:0], d[3]→bits[11:4],
+//                                    d[4][4:0]→bits[16:12], unit seconds.
+// ---------------------------------------------------------------------------
+
+void test_parktime_0x6B7() {
+    printf("\ntest_parktime_0x6B7\n");
+
+    {
+        // 100 s: bits[3:0]=4, bits[11:4]=6, bits[16:12]=0
+        // d[2] upper nibble=4 → d[2]&0xF0=0x40; d[3]=6; d[4]=0
+        auto* v = make_vehicle();
+        auto f = make_frame(0x6B7, {0x00, 0x00, 0x40, 0x06, 0x00, 0x00, 0x00, 0x82});
+        v->IncomingFrameCan3(&f);
+        CHECK(near(StandardMetrics.ms_v_env_parktime->AsFloat(), 100.0f), "Park time 100 s");
+        delete v;
+    }
+
+    {
+        // 3600 s (1 h): bits[3:0]=0, bits[11:4]=0xE1(=225), bits[16:12]=0
+        // d[2]&0xF0=0x00; d[3]=0xE1; d[4]=0
+        auto* v = make_vehicle();
+        auto f = make_frame(0x6B7, {0x00, 0x00, 0x00, 0xE1, 0x00, 0x00, 0x00, 0x82});
+        v->IncomingFrameCan3(&f);
+        CHECK(near(StandardMetrics.ms_v_env_parktime->AsFloat(), 3600.0f), "Park time 3600 s (1 h)");
+        delete v;
+    }
+
+    {
+        // 86400 s (24 h = 0x15180): bits[3:0]=0, bits[11:4]=0x18(=24), bits[16:12]=0x15(=21)
+        // d[2]&0xF0=0x00; d[3]=0x18; d[4]&0x1F=0x15
+        auto* v = make_vehicle();
+        auto f = make_frame(0x6B7, {0x00, 0x00, 0x00, 0x18, 0x15, 0x00, 0x00, 0x82});
+        v->IncomingFrameCan3(&f);
+        CHECK(near(StandardMetrics.ms_v_env_parktime->AsFloat(), 86400.0f), "Park time 86400 s (24 h)");
+        delete v;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 0x06B5 — ambient temp: solar sensor and outside air (startup sentinel d[6]==0xFE)
 // ---------------------------------------------------------------------------
 
@@ -794,6 +870,8 @@ int main() {
     test_hood_0x65A();
     test_innentemp_0x66E();
     test_odo_0x6B7();
+    test_ignition_0x3C0();
+    test_parktime_0x6B7();
     test_ambient_temp_0x6B5();
     test_kcan_resets_idle_counter();
     test_fcan_filter_encoding();
