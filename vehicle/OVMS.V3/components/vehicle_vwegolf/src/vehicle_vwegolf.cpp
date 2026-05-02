@@ -385,6 +385,17 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
                      StandardMetrics.ms_v_charge_type->AsString().c_str(), d[3], d[5], f);
             break;
         }
+        case 0x03C0: {
+            // ZAS/Klemme status: d[2] encodes ignition state.
+            // 0x03 = Ready/driving; 0x00 = fully off.
+            // 0x01 observed during 13s shutdown ramp after P is selected; may also
+            // appear during startup ACC (button press without brake) — not yet captured.
+            // Treat any non-zero value as "on" so the metric stays true through shutdown.
+            StandardMetrics.ms_v_env_on->SetValue(d[2] != 0x00);
+            ESP_LOGV(TAG, "0x03C0 ignition=%s (d[2]=0x%02x)",
+                     d[2] != 0x00 ? "on" : "off", d[2]);
+            break;
+        }
         case 0x059E: {
             // BMS battery pack temperature. Factor 0.5°C, offset -40°C.
             // d[2]==0xFE is the startup sentinel (decodes to 87°C).
@@ -496,9 +507,11 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             uint32_t odo = (uint32_t)(d[0]) | ((uint32_t)(d[1]) << 8) | ((uint32_t)(d[2] & 0x0F) << 16);
             StandardMetrics.ms_v_pos_odometer->SetValue(odo);
 
-            // Park time: bit-field across d[2:4]. Exact encoding not fully confirmed.
-            u32 = ((uint32_t)(d[2] & 0xF0) << 4) | ((uint32_t)(d[3]) << 4) |
-                  ((uint32_t)(d[4] & 0x1F) << 12);
+            // Park time: 17-bit value packed across d[2][7:4], d[3], d[4][4:0], unit seconds.
+            // d[2] upper nibble → bits [3:0]; d[3] → bits [11:4]; d[4][4:0] → bits [16:12].
+            u32 = ((uint32_t)(d[2] & 0xF0) >> 4) |   // bits [3:0]
+                  ((uint32_t)(d[3]) << 4) |            // bits [11:4]
+                  ((uint32_t)(d[4] & 0x1F) << 12);    // bits [16:12]
             StandardMetrics.ms_v_env_parktime->SetValue(u32);
 
             // Outside temperature (filtered): factor 0.5°C, offset -50°C.
@@ -529,6 +542,15 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     bool just_went_idle = (m_bus_idle_ticks == VWEGOLF_BUS_TIMEOUT_SECS);
     ESP_LOGV(TAG, "Ticker1: bus_idle=%u alive=%d ocu=%d", m_bus_idle_ticks, bus_alive,
              m_ocu_active);
+
+    // v.e.awake: true whenever KCAN is alive (bus has traffic).
+    // Controls server.v3 updatetime selection: awake=60s, idle=600s.
+    StandardMetrics.ms_v_env_awake->SetValue(bus_alive);
+
+    // v.e.on: not set here — no confirmed continuous broadcast carrying a clean
+    // ignition/ready signal has been identified yet. ZAS_01 (0x032A) and Klemmen
+    // (0x0040) are event-driven and go silent once the transition completes.
+    // Needs a dedicated cold-start capture to confirm the authoritative bit.
 
     // Clear OCU node presence on either condition:
     //   1. Bus went idle (no frames for VWEGOLF_BUS_TIMEOUT_SECS) — no one to hear us.
