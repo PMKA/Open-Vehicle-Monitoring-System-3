@@ -99,6 +99,7 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
     cmd_xvg->RegisterCommand("fold_mirrors", "Fold mirrors in",
                              [this](...) { CommandMirrorFoldIn(); });
 
+
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
     WebInit();
 #endif
@@ -791,6 +792,14 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::SendClimaBapBurst(bool enable
     // every exit path below — a 0x5A7 between frames blocks the continuation.
     m_bap_burst_active = true;
 
+    // Re-arm the session counters on every burst, not just on WakeKcanBus. On a warm
+    // bus retry (m_ocu_active was false but counters still hold their previous session's
+    // final values), a stale m_ocu_grace_secs >= VWEGOLF_OCU_ACK_GRACE_SECS would trip
+    // grace_expired on the very first Ticker1 tick, clearing OCU before the ECU ever
+    // receives sustained heartbeats. Mirrors what WakeKcanBus already does.
+    m_ocu_grace_secs = 255;    // arm fresh ACK wait sentinel
+    m_ocu_session_secs = 0;    // restart session cap
+
     uint8_t data[8];
 
     // Frame 1: BAP multi-frame start → port 0x19 (clima parameters), 8-byte payload.
@@ -890,6 +899,20 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandClimateControl(bool en
         m_clima_pending_enable = enable;
         m_clima_pending_tick = xTaskGetTickCount();
         return Success;
+    }
+
+    // Bus is already alive but we may not be in the NM ring yet (m_ocu_active false when
+    // the car woke from ignition/charging without us sending WakeKcanBus). If the OEM OCU
+    // is absent, join the ring now so our heartbeats keep the ECU awake after the burst.
+    // If the OEM OCU is present it is already maintaining the ring — ECUs are awake and
+    // the clima ECU will accept BAP commands regardless; skip SendNmAlive to avoid sharing
+    // CAN ID 0x1B000067 (same guard as the Ticker1 heartbeat path).
+    if (!m_ocu_active && m_oem_ocu_idle_ticks >= VWEGOLF_BUS_TIMEOUT_SECS) {
+        ESP_LOGI(TAG, "Climate control: bus alive, OEM OCU absent — joining NM ring");
+        m_ocu_active = true;
+        m_ocu_session_secs = 0;
+        m_ocu_grace_secs = 255;
+        SendNmAlive();
     }
 
     return SendClimaBapBurst(enable);
