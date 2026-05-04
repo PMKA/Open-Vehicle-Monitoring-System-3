@@ -67,6 +67,20 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
 
     cmd_xvg->RegisterCommand("fold_mirrors", "Fold mirrors in",
                              [this](...) { CommandMirrorFoldIn(); });
+
+    // xvg clima <temp> — set target temperature in RAM without writing to flash.
+    // Use climatecontrol on/off to start/stop. This avoids the config.changed WDT
+    // crash caused by "config set xvg cc-temp". HA temperature_command_template:
+    //   "xvg clima {{ value | int }}"
+    cmd_xvg->RegisterCommand("clima", "Set clima target temperature (16-30 C)",
+        [this](int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv) {
+            int t = atoi(argv[0]);
+            if (t >= 16 && t <= 30) {
+                m_clima_temp = (uint8_t)t;
+            } else {
+                writer->printf("Error: temperature must be 16-30 C\n");
+            }
+        }, "<temp°C>", 1, 1);
 }
 
 OvmsVehicleVWeGolf::~OvmsVehicleVWeGolf() {
@@ -762,6 +776,14 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::SendClimaBapBurst(bool enable
     // every exit path below — a 0x5A7 between frames blocks the continuation.
     m_bap_burst_active = true;
 
+    // Re-arm the session counters on every burst, not just on WakeKcanBus. On a warm
+    // bus retry (m_ocu_active was false but counters still hold their previous session's
+    // final values), a stale m_ocu_grace_secs >= VWEGOLF_OCU_ACK_GRACE_SECS would trip
+    // grace_expired on the very first Ticker1 tick, clearing OCU before the ECU ever
+    // receives sustained heartbeats. Mirrors what WakeKcanBus already does.
+    m_ocu_grace_secs = 255;    // arm fresh ACK wait sentinel
+    m_ocu_session_secs = 0;    // restart session cap
+
     uint8_t data[8];
 
     // Frame 1: BAP multi-frame start → port 0x19 (clima parameters), 8-byte payload.
@@ -791,7 +813,19 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::SendClimaBapBurst(bool enable
 
     // Frame 2: BAP continuation — remaining payload bytes including target temperature.
     // Temperature encoding: raw = (celsius - 10) * 10  (e.g. 21°C → 0x6E)
-    uint8_t climate_temp = (uint8_t)MyConfig.GetParamValueInt("xvg", "cc-temp", 21);
+    // Use the standard cabin setpoint metric (v.e.cabinsetpoint) so HA can control
+    // temperature via the thermostat entity without a config set / config.changed event.
+    // Temperature priority: xvg clima on <temp> arg → v.e.cabinsetpoint metric → xvg/cc-temp config → 21°C default.
+    // m_clima_temp is set inline by the command handler — no config write, no config.changed event.
+    uint8_t climate_temp;
+    if (m_clima_temp != 0) {
+        climate_temp = m_clima_temp;
+    } else {
+        float sp = StandardMetrics.ms_v_env_cabinsetpoint->AsFloat(0);
+        climate_temp = (sp >= 16.0f && sp <= 30.0f)
+            ? (uint8_t)sp
+            : (uint8_t)MyConfig.GetParamValueInt("xvg", "cc-temp", 21);
+    }
     uint8_t temp_raw = (uint8_t)((climate_temp - 10) * 10);
     data[0] = 0xC0;  // multi-frame continuation, channel 0
     data[1] = 0x06;  // unknown
@@ -861,6 +895,20 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandClimateControl(bool en
         m_clima_pending_enable = enable;
         m_clima_pending_tick = xTaskGetTickCount();
         return Success;
+    }
+
+    // Bus is already alive but we may not be in the NM ring yet (m_ocu_active false when
+    // the car woke from ignition/charging without us sending WakeKcanBus). If the OEM OCU
+    // is absent, join the ring now so our heartbeats keep the ECU awake after the burst.
+    // If the OEM OCU is present it is already maintaining the ring — ECUs are awake and
+    // the clima ECU will accept BAP commands regardless; skip SendNmAlive to avoid sharing
+    // CAN ID 0x1B000067 (same guard as the Ticker1 heartbeat path).
+    if (!m_ocu_active && m_oem_ocu_idle_ticks >= VWEGOLF_BUS_TIMEOUT_SECS) {
+        ESP_LOGI(TAG, "Climate control: bus alive, OEM OCU absent — joining NM ring");
+        m_ocu_active = true;
+        m_ocu_session_secs = 0;
+        m_ocu_grace_secs = 255;
+        SendNmAlive();
     }
 
     return SendClimaBapBurst(enable);

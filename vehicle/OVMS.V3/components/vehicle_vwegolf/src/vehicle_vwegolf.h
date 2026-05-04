@@ -133,6 +133,11 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     bool m_clima_pending_enable = false;
     uint32_t m_clima_pending_tick = 0;
 
+    // Target temperature for the next clima command. Set by `xvg clima on <temp>` so
+    // the temperature can be passed inline without a config write. Falls back to
+    // v.e.cabinsetpoint then xvg/cc-temp if never explicitly set (0 = unset sentinel).
+    uint8_t m_clima_temp = 0;
+
     bool m_mirror_fold_in_requested = false;
     bool m_horn_requested = false;
     bool m_indicators_requested = false;
