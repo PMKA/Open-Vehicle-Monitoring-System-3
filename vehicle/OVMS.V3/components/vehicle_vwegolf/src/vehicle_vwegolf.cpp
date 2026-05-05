@@ -794,8 +794,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::SendClimaBapBurst(bool enable
     data[2] = 0x29;           // BAP opcode=2, node=0x25 [5:2]
     data[3] = 0x59;           // BAP node=0x25 [1:0], port=0x19
     data[4] = m_bap_counter;  // rolling counter; ACK will echo this | 0x80
-    data[5] = 0x06;           // duration: 0x06 = 15 min (confirmed from capture: port 51 BCD
-                              // countdown, 30s per unit, 0x06 * 150s = 15 min). Use 0x04 for 10 min.
+    data[5] = 0x06;           // constant in all captures (start and stop); meaning unknown
     data[6] = 0x00;           // unknown
     data[7] = 0x01;           // unknown (mode/profile flag)
     // Accept both ESP_OK (frame in TWAI HW FIFO, physical TX imminent) and ESP_QUEUED
