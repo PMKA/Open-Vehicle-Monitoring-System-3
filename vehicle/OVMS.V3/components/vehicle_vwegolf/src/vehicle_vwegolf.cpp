@@ -878,14 +878,18 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandClimateControl(bool en
         return Fail;
     }
 
-    // Wake the bus if it has been quiet long enough that ECUs are likely sleeping.
-    // Two conditions must both be true:
+    // Wake the bus only for start, not stop. If clima is running, the ECU is already
+    // awake and the BAP stop burst can be sent directly. If clima is not running and
+    // the bus is asleep, there is nothing to stop — sending WakeKcanBus (which resets
+    // the CAN controller) before a stop would cause TX queue overflows on the burst.
+    // Two conditions for start wake:
     //   1. No KCAN frame for >= CLIMA_WAKE_SECS (bus is going/gone to sleep).
     //   2. No non-zero OEM 0x5A7 for >= CLIMA_WAKE_SECS (OEM OCU is off — safe to
     //      send our heartbeat without causing an arbitration-loss → bus-off cycle).
     // Defer the BAP burst to Ticker1 so the dispatch task isn't blocked for 1 s while
     // the NM-join flood subsides. Ticker1 fires once VWEGOLF_CLIMA_SETTLE_MS elapses.
-    if (m_bus_idle_ticks >= VWEGOLF_CLIMA_WAKE_SECS &&
+    if (enable &&
+        m_bus_idle_ticks >= VWEGOLF_CLIMA_WAKE_SECS &&
         m_oem_ocu_idle_ticks >= VWEGOLF_CLIMA_WAKE_SECS) {
         ESP_LOGI(TAG, "Climate control: KCAN quiet %u s, OEM OCU quiet %u s — waking bus",
                  m_bus_idle_ticks, m_oem_ocu_idle_ticks);
