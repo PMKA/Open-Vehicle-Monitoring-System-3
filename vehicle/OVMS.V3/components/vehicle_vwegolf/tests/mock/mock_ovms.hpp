@@ -94,7 +94,7 @@ struct OvmsMetric {
     void SetValue(T v, int /*unit*/) { SetValue(v); }  // unit arg used by real metrics, ignored here
     void Clear()                    { g_metrics.numbers.erase(name); }
     T    AsValue() const  { return static_cast<T>(g_metrics.numbers[name]); }
-    float AsFloat() const { return static_cast<float>(g_metrics.numbers[name]); }
+    float AsFloat(float /*def*/ = 0.0f) const { return static_cast<float>(g_metrics.numbers[name]); }
 };
 
 template<>
@@ -196,7 +196,10 @@ extern OvmsConfig MyConfig;
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
-struct OvmsWriter {};
+struct OvmsWriter {
+    void puts(const char* s) { (void)s; }
+    int printf(const char* fmt, ...) { (void)fmt; return 0; }
+};
 struct OvmsCommand {
     OvmsCommand* RegisterCommand(const char*, const char*, ...) { return this; }
 };

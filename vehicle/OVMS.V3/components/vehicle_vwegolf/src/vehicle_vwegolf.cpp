@@ -830,6 +830,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::SendClimaBapBurst(bool enable
     // Frame 2: BAP continuation — remaining payload bytes including target temperature.
     // Temperature encoding: raw = (celsius - 10) * 10  (e.g. 21°C → 0x6E)
     uint8_t climate_temp = (uint8_t)MyConfig.GetParamValueInt("xvg", "cc-temp", 21);
+
     uint8_t temp_raw = (uint8_t)((climate_temp - 10) * 10);
     data[0] = 0xC0;  // multi-frame continuation, channel 0
     data[1] = 0x06;  // unknown
