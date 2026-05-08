@@ -664,6 +664,10 @@ void OvmsVehicleVWeGolf::WakeKcanBus() {
     m_ocu_active = true;
     m_ocu_session_secs = 0;
     m_ocu_grace_secs = 255;
+    // Reset the bus-idle counter so Ticker1's deferred-clima guard sees the bus as alive
+    // during the settle window. Without this, m_bus_idle_ticks stays at its saturated
+    // value (254) and the very next Ticker1 fires the !bus_alive abort before 1 s elapses.
+    m_bus_idle_ticks = 0;
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandWakeup() {

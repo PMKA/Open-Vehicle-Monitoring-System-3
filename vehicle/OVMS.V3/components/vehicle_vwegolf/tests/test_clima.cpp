@@ -255,6 +255,66 @@ void test_clima_deferred_burst_fires() {
     delete v;
 }
 
+// Regression: m_bus_idle_ticks saturated at 254 (car parked/charging for >4 min).
+// WakeKcanBus must reset the counter so Ticker1 doesn't abort on !bus_alive before
+// the 1-second settle window elapses — even if no ECU frame arrives in that window.
+void test_clima_deferred_burst_saturated_counter() {
+    printf("\ntest_clima_deferred_burst_saturated_counter\n");
+    g_metrics = MetricStore{};
+    g_tick_count = 0;
+    auto* v = new OvmsVehicleVWeGolf();
+
+    // Saturate the counter — car has been asleep for hours.
+    // Drive the ticker until the counter caps (254 ticks past BUS_TIMEOUT).
+    for (int i = 0; i < 254; i++) {
+        call_ticker1(v, i);
+    }
+    // Confirm it's saturated and no CAN frame has been injected.
+    CHECK(v->m_bus_idle_ticks == 254, "Counter saturated at 254 before wake");
+
+    // Trigger clima — bus is idle, should call WakeKcanBus and defer burst.
+    kcan(v)->tx_log.clear();
+    auto result = v->CommandClimateControl(true);
+    CHECK(result == Success, "Clima start succeeds with saturated counter");
+
+    // WakeKcanBus must have reset m_bus_idle_ticks to 0.
+    CHECK(v->m_bus_idle_ticks == 0, "WakeKcanBus resets m_bus_idle_ticks to 0");
+    CHECK(v->m_clima_pending, "Burst is deferred (m_clima_pending=true)");
+
+    // Ticker1 fires with NO incoming ECU frame — without the fix this would
+    // increment the counter to 1 then evaluate bus_alive=(1<10)=true. But the
+    // original bug had it staying at 254, so bus_alive=false → immediate abort.
+    // With the fix the counter is 0 → increments to 1 → bus_alive=true → waits.
+    kcan(v)->tx_log.clear();
+    call_ticker1(v, 255);
+    bool aborted_early = !v->m_clima_pending &&
+                         !StandardMetrics.ms_v_env_hvac->AsBool();
+    CHECK(!aborted_early, "Deferred burst NOT aborted by first Ticker1 after wake");
+    CHECK(v->m_clima_pending, "m_clima_pending still true — waiting for settle window");
+
+    // No BAP yet — settle window not elapsed.
+    bool has_bap_early = false;
+    for (auto& r : kcan(v)->tx_log) {
+        if (r.extended && r.id == 0x17332501) has_bap_early = true;
+    }
+    CHECK(!has_bap_early, "BAP not sent before settle window");
+
+    // Advance past VWEGOLF_CLIMA_SETTLE_MS and fire Ticker1 — burst must go out.
+    advance_ms(VWEGOLF_CLIMA_SETTLE_MS);
+    kcan(v)->tx_log.clear();
+    call_ticker1(v, 256);
+
+    size_t bap_count = 0;
+    for (auto& r : kcan(v)->tx_log) {
+        if (r.extended && r.id == 0x17332501) bap_count++;
+    }
+    CHECK(bap_count == 3, "3 BAP frames fired after settle (saturated counter path)");
+    CHECK(StandardMetrics.ms_v_env_hvac->AsBool(),
+          "HVAC metric true after deferred start from saturated counter");
+
+    delete v;
+}
+
 void test_clima_counter_increments() {
     printf("\ntest_clima_counter_increments\n");
     g_metrics = MetricStore{};
@@ -467,6 +527,7 @@ void test_clima_all() {
     test_clima_busoff_aborts();
     test_clima_wakes_sleeping_bus();
     test_clima_deferred_burst_fires();
+    test_clima_deferred_burst_saturated_counter();
     test_clima_wakes_in_twilight();
     test_clima_no_wake_when_oem_ocu_active();
     test_clima_counter_increments();

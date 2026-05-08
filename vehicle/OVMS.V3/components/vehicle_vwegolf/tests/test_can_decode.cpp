@@ -720,6 +720,56 @@ void test_fcan_filter_encoding() {
 // main
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+// Ticker helpers used by the deferred-clima regression test below.
+static void advance_ms(uint32_t ms) { g_tick_count += ms; }
+static void call_ticker1(OvmsVehicleVWeGolf* v, uint32_t tick) {
+    static_cast<OvmsVehicle*>(v)->Ticker1(tick);
+}
+
+// Regression: m_bus_idle_ticks saturated at 254 (car parked/charging for >4 min).
+// WakeKcanBus must reset the counter so Ticker1 doesn't abort on !bus_alive before
+// the 1-second settle window elapses — even if no ECU frame arrives in that window.
+void test_clima_deferred_burst_saturated_counter() {
+    printf("\ntest_clima_deferred_burst_saturated_counter\n");
+    g_metrics = MetricStore{};
+    g_tick_count = 0;
+    auto* v = new OvmsVehicleVWeGolf();
+
+    // Saturate the idle counter — car has been asleep for hours.
+    for (int i = 0; i < 254; i++) call_ticker1(v, i);
+    CHECK(v->test_bus_idle_ticks() == 254, "Counter saturated at 254 before wake");
+
+    // Trigger clima — bus is idle, should call WakeKcanBus and defer the BAP burst.
+    auto result = v->CommandClimateControl(true);
+    CHECK(result == Success, "Clima start succeeds with saturated counter");
+
+    // WakeKcanBus must have reset m_bus_idle_ticks to 0.
+    CHECK(v->test_bus_idle_ticks() == 0, "WakeKcanBus resets m_bus_idle_ticks to 0");
+
+    // Set hvac=true as a sentinel. If the abort path fires on the next Ticker1 it
+    // sets hvac=false (SetValue(!enable)). If the fix holds, hvac stays true.
+    StandardMetrics.ms_v_env_hvac->SetValue(true);
+
+    // Ticker1 fires with NO incoming ECU frame. Without the fix, m_bus_idle_ticks
+    // was still 254 here → bus_alive=false → deferred burst aborted → hvac=false.
+    // With the fix, counter was reset to 0 → increments to 1 → bus_alive=true → wait.
+    call_ticker1(v, 255);
+    CHECK(StandardMetrics.ms_v_env_hvac->AsBool(),
+          "Deferred burst NOT aborted by first Ticker1 (hvac sentinel still true)");
+
+    // Advance past settle window — burst must fire and set hvac=true optimistically.
+    advance_ms(VWEGOLF_CLIMA_SETTLE_MS);
+    call_ticker1(v, 256);
+    CHECK(StandardMetrics.ms_v_env_hvac->AsBool(),
+          "HVAC metric true after deferred start from saturated counter");
+
+    delete v;
+}
+
 extern void test_crtd_replay();
 extern void test_crtd_replay_kcan();
 
@@ -747,6 +797,7 @@ int main() {
     test_ambient_temp_0x6B5();
     test_kcan_resets_idle_counter();
     test_fcan_filter_encoding();
+    test_clima_deferred_burst_saturated_counter();
     test_crtd_replay();
     test_crtd_replay_kcan();
 
