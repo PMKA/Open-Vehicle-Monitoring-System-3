@@ -67,9 +67,10 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
                    (static_cast<uint32_t>(sid & 0x7) << 21);
         };
         // MCP2515 has 2 RX buffers: RXB0 uses mask[0] + filter[0..1] (2 slots);
-        // RXB1 uses mask[1] + filter[2..5] (4 slots). We need 5 unique IDs total;
-        // filter[5] duplicates filter[4] (0x6B4) so the unused slot does not
-        // accidentally accept id 0 with the all-don't-care default.
+        // RXB1 uses mask[1] + filter[2..5] (4 slots). 6 unique IDs fill all slots.
+        // 0x569/0x594 are FCAN-only OBC/charge frames — KCAN sleeps during AC
+        // charging, so they must be in the hardware filter to reach IncomingFrameCan2.
+        // VIN (0x6B4) is decoded from KCAN via IncomingFrameCan3 when the car is awake.
         mcp2515_filter_config_t f = {};
         f.mask[0].u32   = mcp_sid(0x7FF);
         f.mask[1].u32   = mcp_sid(0x7FF);
@@ -77,8 +78,8 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         f.filter[1].u32 = mcp_sid(0x187);   // gear selector          -> RXB0
         f.filter[2].u32 = mcp_sid(0x191);   // BMS current/voltage    -> RXB1
         f.filter[3].u32 = mcp_sid(0x2AF);   // trip energy            -> RXB1
-        f.filter[4].u32 = mcp_sid(0x6B4);   // VIN                    -> RXB1
-        f.filter[5].u32 = mcp_sid(0x6B4);   // (duplicate of filter[4] to fill unused slot)
+        f.filter[4].u32 = mcp_sid(0x569);   // OBC AC inlet           -> RXB1
+        f.filter[5].u32 = mcp_sid(0x594);   // HV charge management   -> RXB1
         if (static_cast<mcp2515*>(m_can2)->SetAcceptanceFilter(f) != ESP_OK)
             ESP_LOGE(TAG, "FCAN acceptance filter setup failed — all frames will reach ISR");
     }
@@ -199,31 +200,85 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
             ESP_LOGV(TAG, "0x187 gear nibble=%u", gear);
             break;
         }
-        case 0x6B4: {
-            // VIN is broadcast in three frames distinguished by data[0] (0, 1, 2).
-            // We assemble all three before committing — a partial VIN is meaningless.
-            // Once all three are received the VIN is immutable; further frames are ignored.
-            uint8_t frame_idx = d[0];
-            if (m_vin_parts_received == 0x07) break;
+        case 0x0569: {
+            // OBC AC inlet status: line voltage and charge current.
+            // d[4]: AC line voltage, factor 1 V/bit (0xf8 = 248 V observed in NZ).
+            //       Present whenever cable is plugged in (EVSE line voltage on cable).
+            // d[5]: AC charge current, factor 1 A/bit; 0x00 when OBC is idle.
+            // d[1] bit 6 (0x40): OBC-side flag, but observed to be set during driving
+            //       too (EVSE handshake residual or OBC state machine). Use
+            //       charge_inprogress from 0x0594 as the authoritative gate so that
+            //       current/power are only exposed during a real charge session.
+            // Note: voltage/current scaling unconfirmed from a single location; factor
+            // 1 V/bit and 1 A/bit are consistent with observed values (248 V, 9 A) and
+            // the measured DC battery power (~1.6 kW) with expected OBC losses.
+            f = (float)d[4];
+            if (f > 0.0f)
+                StandardMetrics.ms_v_charge_voltage->SetValue(f);
+            f = StandardMetrics.ms_v_charge_inprogress->AsBool() ? (float)d[5] : 0.0f;
+            StandardMetrics.ms_v_charge_current->SetValue(f);
+            StandardMetrics.ms_v_charge_power->SetValue(
+                StandardMetrics.ms_v_charge_voltage->AsFloat() * f / 1000.0f);
+            ESP_LOGV(TAG, "0x0569 ac_voltage=%.0fV ac_current=%.0fA ac_power=%.3fkW",
+                     StandardMetrics.ms_v_charge_voltage->AsFloat(), f,
+                     StandardMetrics.ms_v_charge_power->AsFloat());
+            break;
+        }
+        case 0x0594: {
+            // HV charge management: AC/DC type, timer, plug, cabin setpoint.
 
-            if (frame_idx == 0) {
-                m_vin_buf[0] = d[5];
-                m_vin_buf[1] = d[6];
-                m_vin_buf[2] = d[7];
-                m_vin_parts_received |= 0x01;
-            } else if (frame_idx == 1) {
-                memcpy(&m_vin_buf[3], &d[1], 7);
-                m_vin_parts_received |= 0x02;
-            } else if (frame_idx == 2) {
-                memcpy(&m_vin_buf[10], &d[1], 7);
-                m_vin_parts_received |= 0x04;
+            // Time to full charge: 9-bit, factor 5 min.
+            u16 = ((uint16_t)(d[1] & 0xF0) >> 4) | ((uint16_t)(d[2] & 0x1F) << 4);
+            StandardMetrics.ms_v_charge_duration_full->SetValue(u16 * 5, Minutes);
+
+            // Charge timer enabled when bits [6:5] of d[2] == 0x01.
+            StandardMetrics.ms_v_charge_timermode->SetValue(((d[2] & 0x60) >> 5) == 0x01);
+
+            // Charging in progress: bit 5 of d[3].
+            {
+                bool was_charging = StandardMetrics.ms_v_charge_inprogress->AsBool();
+                bool is_charging = (d[3] & 0x20) != 0;
+                StandardMetrics.ms_v_charge_inprogress->SetValue(is_charging);
+                StandardMetrics.ms_v_charge_state->SetValue(is_charging ? "charging" : "stopped");
+                if (is_charging != was_charging) {
+                    if (is_charging) NotifyChargeStart();
+                    else NotifyChargeStopped();
+                }
             }
 
-            if (m_vin_parts_received == 0x07) {
-                m_vin_buf[17] = '\0';
-                StandardMetrics.ms_v_vin->SetValue(m_vin_buf);
-                ESP_LOGI(TAG, "VIN: %s", m_vin_buf);
+            // Charge type from bits [3:2] of d[5]: 0=none, 1=AC Type2, 3=cable connected
+            // (charge not needed — e.g. 100% SOC). CCS DC keeps KCAN silent so case 2
+            // is not observable. Do not update in the default case — leave last value.
+            // Charge port open = cable physically present (ChargeType != 0).
+            // The framework's status display gates on ms_v_door_chargeport — without it,
+            // the "Not charging" fallback always shows regardless of charge_inprogress.
+            {
+                uint8_t charge_type = (d[5] & 0x0C) >> 2;
+                switch (charge_type) {
+                    case 0:
+                        StandardMetrics.ms_v_door_chargeport->SetValue(false);
+                        break;
+                    case 1:
+                        StandardMetrics.ms_v_charge_type->SetValue("type2");
+                        StandardMetrics.ms_v_door_chargeport->SetValue(true);
+                        break;
+                    case 3:
+                        // Cable connected, charge complete or not needed.
+                        StandardMetrics.ms_v_door_chargeport->SetValue(true);
+                        break;
+                    default:
+                        break;
+                }
             }
+
+            // Cabin temperature setpoint: 5-bit, factor 0.5°C, offset +15.5°C.
+            f = (d[7] & 0x1F) * 0.5f + 15.5f;
+            StandardMetrics.ms_v_env_cabinsetpoint->SetValue(f);
+
+            ESP_LOGV(TAG, "0x0594 charging=%d timer=%d type=%s d[3]=%02x d[5]=%02x setpoint=%.1f°C",
+                     StandardMetrics.ms_v_charge_inprogress->AsBool(),
+                     StandardMetrics.ms_v_charge_timermode->AsBool(),
+                     StandardMetrics.ms_v_charge_type->AsString().c_str(), d[3], d[5], f);
             break;
         }
     }
@@ -312,87 +367,6 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             ESP_LOGV(TAG, "0x0583 locked=%u fl=%u fr=%u rl=%u rr=%u trunk=%u", (d[2] & 0x02) >> 1,
                      d[3] & 0x01, (d[3] & 0x02) >> 1, (d[3] & 0x04) >> 2, (d[3] & 0x08) >> 3,
                      (d[3] & 0x10) >> 4);
-            break;
-        }
-        case 0x0569: {
-            // OBC AC inlet status: line voltage and charge current.
-            // d[4]: AC line voltage, factor 1 V/bit (0xf8 = 248 V observed in NZ).
-            //       Present whenever cable is plugged in (EVSE line voltage on cable).
-            // d[5]: AC charge current, factor 1 A/bit; 0x00 when OBC is idle.
-            // d[1] bit 6 (0x40): OBC-side flag, but observed to be set during driving
-            //       too (EVSE handshake residual or OBC state machine). Use
-            //       charge_inprogress from 0x0594 as the authoritative gate so that
-            //       current/power are only exposed during a real charge session.
-            // Note: voltage/current scaling unconfirmed from a single location; factor
-            // 1 V/bit and 1 A/bit are consistent with observed values (248 V, 9 A) and
-            // the measured DC battery power (~1.6 kW) with expected OBC losses.
-            f = (float)d[4];
-            if (f > 0.0f)
-                StandardMetrics.ms_v_charge_voltage->SetValue(f);
-            f = StandardMetrics.ms_v_charge_inprogress->AsBool() ? (float)d[5] : 0.0f;
-            StandardMetrics.ms_v_charge_current->SetValue(f);
-            StandardMetrics.ms_v_charge_power->SetValue(
-                StandardMetrics.ms_v_charge_voltage->AsFloat() * f / 1000.0f);
-            ESP_LOGV(TAG, "0x0569 ac_voltage=%.0fV ac_current=%.0fA ac_power=%.3fkW",
-                     StandardMetrics.ms_v_charge_voltage->AsFloat(), f,
-                     StandardMetrics.ms_v_charge_power->AsFloat());
-            break;
-        }
-        case 0x0594: {
-            // HV charge management: AC/DC type, timer, plug, cabin setpoint.
-
-            // Time to full charge: 9-bit, factor 5 min.
-            u16 = ((uint16_t)(d[1] & 0xF0) >> 4) | ((uint16_t)(d[2] & 0x1F) << 4);
-            StandardMetrics.ms_v_charge_duration_full->SetValue(u16 * 5, Minutes);
-
-            // Charge timer enabled when bits [6:5] of d[2] == 0x01.
-            StandardMetrics.ms_v_charge_timermode->SetValue(((d[2] & 0x60) >> 5) == 0x01);
-
-            // Charging in progress: bit 5 of d[3].
-            {
-                bool was_charging = StandardMetrics.ms_v_charge_inprogress->AsBool();
-                bool is_charging = (d[3] & 0x20) != 0;
-                StandardMetrics.ms_v_charge_inprogress->SetValue(is_charging);
-                StandardMetrics.ms_v_charge_state->SetValue(is_charging ? "charging" : "stopped");
-                if (is_charging != was_charging) {
-                    if (is_charging) NotifyChargeStart();
-                    else NotifyChargeStopped();
-                }
-            }
-
-            // Charge type from bits [3:2] of d[5]: 0=none, 1=AC Type2, 3=cable connected
-            // (charge not needed — e.g. 100% SOC). CCS DC keeps KCAN silent so case 2
-            // is not observable. Do not update in the default case — leave last value.
-            // Charge port open = cable physically present (ChargeType != 0).
-            // The framework's status display gates on ms_v_door_chargeport — without it,
-            // the "Not charging" fallback always shows regardless of charge_inprogress.
-            {
-                uint8_t charge_type = (d[5] & 0x0C) >> 2;
-                switch (charge_type) {
-                    case 0:
-                        StandardMetrics.ms_v_door_chargeport->SetValue(false);
-                        break;
-                    case 1:
-                        StandardMetrics.ms_v_charge_type->SetValue("type2");
-                        StandardMetrics.ms_v_door_chargeport->SetValue(true);
-                        break;
-                    case 3:
-                        // Cable connected, charge complete or not needed.
-                        StandardMetrics.ms_v_door_chargeport->SetValue(true);
-                        break;
-                    default:
-                        break;
-                }
-            }
-
-            // Cabin temperature setpoint: 5-bit, factor 0.5°C, offset +15.5°C.
-            f = (d[7] & 0x1F) * 0.5f + 15.5f;
-            StandardMetrics.ms_v_env_cabinsetpoint->SetValue(f);
-
-            ESP_LOGV(TAG, "0x0594 charging=%d timer=%d type=%s d[3]=%02x d[5]=%02x setpoint=%.1f°C",
-                     StandardMetrics.ms_v_charge_inprogress->AsBool(),
-                     StandardMetrics.ms_v_charge_timermode->AsBool(),
-                     StandardMetrics.ms_v_charge_type->AsString().c_str(), d[3], d[5], f);
             break;
         }
         case 0x03C0: {
@@ -498,6 +472,36 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             // Logged for reference; not yet mapped to a standard metric.
             f = d[4] * 0.5f - 40.0f;
             ESP_LOGV(TAG, "0x06B0 fs_temp=%.1f°C", f);
+            break;
+        }
+        case 0x6B4: {
+            // VIN is broadcast in three frames distinguished by data[0] (0, 1, 2).
+            // We assemble all three before committing — a partial VIN is meaningless.
+            // Once all three are received the VIN is immutable; further frames are ignored.
+            // Note: 0x6B4 was previously decoded from FCAN; it is now decoded here from
+            // KCAN (J533 bridges it when the car is awake). The FCAN hardware filter slots
+            // freed by this move are used for 0x569/0x594 (OBC charge frames).
+            uint8_t frame_idx = d[0];
+            if (m_vin_parts_received == 0x07) break;
+
+            if (frame_idx == 0) {
+                m_vin_buf[0] = d[5];
+                m_vin_buf[1] = d[6];
+                m_vin_buf[2] = d[7];
+                m_vin_parts_received |= 0x01;
+            } else if (frame_idx == 1) {
+                memcpy(&m_vin_buf[3], &d[1], 7);
+                m_vin_parts_received |= 0x02;
+            } else if (frame_idx == 2) {
+                memcpy(&m_vin_buf[10], &d[1], 7);
+                m_vin_parts_received |= 0x04;
+            }
+
+            if (m_vin_parts_received == 0x07) {
+                m_vin_buf[17] = '\0';
+                StandardMetrics.ms_v_vin->SetValue(m_vin_buf);
+                ESP_LOGI(TAG, "VIN: %s", m_vin_buf);
+            }
             break;
         }
         case 0x06B5: {

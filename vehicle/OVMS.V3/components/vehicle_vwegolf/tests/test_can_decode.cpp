@@ -105,17 +105,19 @@ void test_vin_0x6B4() {
     auto* v = make_vehicle();
 
     // VIN is split across 3 frames identified by byte0 (0, 1, 2).
+    // 0x6B4 is now decoded from KCAN (IncomingFrameCan3): J533 bridges it
+    // from FCAN when the car is awake; filter slots freed for 0x569/0x594.
     // Frame 0: bytes 5-7 = chars 0-2
     auto f0 = make_frame(0x6B4, {0x00, 0x00, 0x00, 0x00, 0x00, 'W', 'V', 'W'});
-    v->IncomingFrameCan2(&f0);
+    v->IncomingFrameCan3(&f0);
 
     // Frame 1: bytes 1-7 = chars 3-9
     auto f1 = make_frame(0x6B4, {0x01, 'Z', 'Z', 'Z', '1', '2', '3', '4'});
-    v->IncomingFrameCan2(&f1);
+    v->IncomingFrameCan3(&f1);
 
     // Frame 2: bytes 1-7 = chars 10-16
     auto f2 = make_frame(0x6B4, {0x02, '5', '6', '7', '8', '9', 'A', 'B'});
-    v->IncomingFrameCan2(&f2);
+    v->IncomingFrameCan3(&f2);
 
     CHECK(StandardMetrics.ms_v_vin->AsValue() == "WVWZZZ123456789AB",
           "VIN assembled from 3 frames");
@@ -291,7 +293,7 @@ void test_charge_0x594() {
         // AC Type2: d[5]&0x0C=0x04 → charge_type=1
         // setpoint 20°C: (d[7]&0x1F)*0.5+15.5=20 → d[7]=0x09
         auto f = make_frame(0x594, {0x00, 0x80, 0x21, 0x20, 0x00, 0x04, 0x00, 0x09});
-        v->IncomingFrameCan3(&f);
+        v->IncomingFrameCan2(&f);
         CHECK(StandardMetrics.ms_v_charge_duration_full->AsValue() == 120,
               "Charge duration 120 min");
         CHECK(StandardMetrics.ms_v_charge_timermode->AsBool(),              "Charge timer enabled");
@@ -307,7 +309,7 @@ void test_charge_0x594() {
         auto* v = make_vehicle();
         // not charging, no cable, timer off, setpoint=15.5°C (raw=0)
         auto f = make_frame(0x594, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
-        v->IncomingFrameCan3(&f);
+        v->IncomingFrameCan2(&f);
         CHECK(!StandardMetrics.ms_v_charge_inprogress->AsBool(),           "Not charging");
         CHECK(StandardMetrics.ms_v_charge_state->AsValue() == "stopped",   "State=stopped");
         CHECK(!StandardMetrics.ms_v_door_chargeport->AsBool(),             "Charge port closed");
@@ -328,9 +330,9 @@ void test_ac_inlet_0x569() {
         // Charging: charge_inprogress set by 0x0594, then 0x569 with d[4]=0xf8 (248V), d[5]=0x09 (9A)
         auto* v = make_vehicle();
         auto f594 = make_frame(0x594, {0x00, 0x80, 0x21, 0x20, 0x00, 0x04, 0x00, 0x09});
-        v->IncomingFrameCan3(&f594);
+        v->IncomingFrameCan2(&f594);
         auto f = make_frame(0x569, {0x00, 0x40, 0x01, 0x02, 0xf8, 0x09, 0x00, 0x00});
-        v->IncomingFrameCan3(&f);
+        v->IncomingFrameCan2(&f);
         CHECK(near(StandardMetrics.ms_v_charge_voltage->AsFloat(), 248.0f), "AC voltage 248V");
         CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 9.0f),   "AC current 9A");
         CHECK(near(StandardMetrics.ms_v_charge_power->AsFloat(), 248.0f * 9.0f / 1000.0f), "AC power 2.232kW");
@@ -341,7 +343,7 @@ void test_ac_inlet_0x569() {
         // Idle (cable still plugged in): charge_inprogress false, d[4]=0xf8 (248V), d[5]=0x00 (0A)
         auto* v = make_vehicle();
         auto f = make_frame(0x569, {0x00, 0x00, 0x01, 0x02, 0xf8, 0x00, 0x00, 0x00});
-        v->IncomingFrameCan3(&f);
+        v->IncomingFrameCan2(&f);
         CHECK(near(StandardMetrics.ms_v_charge_voltage->AsFloat(), 248.0f), "AC voltage 248V when idle");
         CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 0.0f),   "AC current 0A when idle");
         CHECK(near(StandardMetrics.ms_v_charge_power->AsFloat(), 0.0f),     "AC power 0kW when idle");
@@ -353,7 +355,7 @@ void test_ac_inlet_0x569() {
         // Current and power must be zeroed; voltage may still be stale but is not touched.
         auto* v = make_vehicle();
         auto f = make_frame(0x569, {0x00, 0x00, 0x01, 0x02, 0xf8, 0x08, 0x00, 0x00});
-        v->IncomingFrameCan3(&f);
+        v->IncomingFrameCan2(&f);
         CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 0.0f), "AC current 0A when flag clear (driving)");
         CHECK(near(StandardMetrics.ms_v_charge_power->AsFloat(),   0.0f), "AC power 0kW when flag clear (driving)");
         delete v;
@@ -365,7 +367,7 @@ void test_ac_inlet_0x569() {
         // 0x0594 not seen → charge_inprogress defaults false → current must be 0.
         auto* v = make_vehicle();
         auto f = make_frame(0x569, {0x00, 0x40, 0x01, 0x02, 0xf8, 0x08, 0x00, 0x00});
-        v->IncomingFrameCan3(&f);
+        v->IncomingFrameCan2(&f);
         CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 0.0f), "AC current 0A: OBC flag set but not charging (driving)");
         CHECK(near(StandardMetrics.ms_v_charge_power->AsFloat(),   0.0f), "AC power 0kW: OBC flag set but not charging (driving)");
         delete v;
@@ -377,17 +379,17 @@ void test_ac_inlet_0x569() {
         auto* v = make_vehicle();
         // First: set up charging state via 0x0594 (d[3]=0x20 → is_charging)
         auto f594_on = make_frame(0x594, {0x00, 0x80, 0x21, 0x20, 0x00, 0x04, 0x00, 0x09});
-        v->IncomingFrameCan3(&f594_on);
+        v->IncomingFrameCan2(&f594_on);
         // Charging 0x569 during charge session
         auto f569_chg = make_frame(0x569, {0x00, 0x40, 0x01, 0x02, 0xf8, 0x09, 0x00, 0x00});
-        v->IncomingFrameCan3(&f569_chg);
+        v->IncomingFrameCan2(&f569_chg);
         CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 9.0f), "AC current 9A during charge session");
         // Now 0x0594 clears charge_inprogress (d[3]=0x00)
         auto f594_off = make_frame(0x594, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
-        v->IncomingFrameCan3(&f594_off);
+        v->IncomingFrameCan2(&f594_off);
         // 0x569 still arrives with d[1]=0x40, d[5]=0x08 (OBC winding down)
         auto f569_end = make_frame(0x569, {0x00, 0x40, 0x01, 0x02, 0xf8, 0x08, 0x00, 0x00});
-        v->IncomingFrameCan3(&f569_end);
+        v->IncomingFrameCan2(&f569_end);
         CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 0.0f), "AC current cleared after charge session ends");
         CHECK(near(StandardMetrics.ms_v_charge_power->AsFloat(),   0.0f), "AC power cleared after charge session ends");
         delete v;
