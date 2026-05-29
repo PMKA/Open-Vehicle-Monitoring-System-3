@@ -100,8 +100,11 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
  private:
     // Seconds since the last KCAN (can3) frame arrived. Reset to 0 in IncomingFrameCan3,
     // incremented each second in Ticker1. Bus is alive while < VWEGOLF_BUS_TIMEOUT_SECS.
-    // Initialized to timeout so we treat the bus as offline at cold boot.
-    uint8_t m_bus_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
+    // Initialized to TIMEOUT-1 so the first Ticker1 tick with no KCAN frames increments
+    // to exactly the threshold, firing just_went_idle and clearing stale metrics (e.g.
+    // v.e.hvac) that may be retained on the MQTT broker from a previous session.
+    // If KCAN is active at boot, IncomingFrameCan3 resets to 0 before Ticker1 fires.
+    uint8_t m_bus_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS - 1;
 
     // Seconds since the last non-zero 0x5A7 from the OEM OCU. While the car is on or
     // just turned off, the OEM OCU sends non-zero 0x5A7 frames that conflict with our
