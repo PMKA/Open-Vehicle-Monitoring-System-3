@@ -592,6 +592,15 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         ESP_LOGI(TAG, "OCU presence cleared: %s", reason);
     }
 
+    // OEM HVAC requires the car powered up (KL15), which keeps KCAN alive.
+    // 0x5EA goes silent at ignition-off so the metric freezes at its last value.
+    // Clear it when the bus goes idle — unlike charge_inprogress, HVAC cannot
+    // be active while KCAN is sleeping.
+    if (just_went_idle) {
+        StandardMetrics.ms_v_env_hvac->SetValue(false);
+        ESP_LOGD(TAG, "KCAN idle: cleared hvac");
+    }
+
     // Guard: only heartbeat when we've joined the bus and the bus has live traffic.
     if (m_ocu_active && bus_alive) {
         SendNmAlive();
