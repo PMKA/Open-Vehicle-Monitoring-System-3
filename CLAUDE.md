@@ -87,15 +87,15 @@ clang-format -i vehicle/OVMS.V3/components/vehicle_vwegolf/src/*.{cpp,h}
 This is a personal fork — no upstream PRs. All changes stay in `origin` (PMKA).
 
 - `master` — tracks upstream, no direct commits
-- `dev` — main working branch; always stable/tested
-- `fix/*` / `feat/*` — short-lived branches off `dev` for each change
+- `vwegolf-pmka` — main working branch; always stable/tested
+- `fix/*` / `feat/*` — short-lived branches off `vwegolf-pmka` for each change
 
 Per fix/feat:
-1. Branch off `dev`: `git checkout -b fix/description`
+1. Branch off `vwegolf-pmka`: `git checkout -b fix/description`
 2. Make changes + run native tests: `make -C vehicle/OVMS.V3/components/vehicle_vwegolf/tests test`
 3. Build firmware and OTA flash to module
 4. Verify on car
-5. Merge back: `git checkout dev && git merge --no-ff fix/description`
+5. Merge back: `git checkout vwegolf-pmka && git merge --no-ff fix/description`
 
 Hooks: `fix/*`/`feat/*` push blocked unless native tests pass.
 
