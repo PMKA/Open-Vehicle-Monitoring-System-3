@@ -14,11 +14,11 @@ OVMS3 fork, VW e-Golf. ESP32 telemetry/ctrl via CAN. Focus: `vehicle/OVMS.V3/com
 
 **Ext RE:** https://github.com/thomasakarlsen/e-golf-comfort-can — primary KCAN/BAP ref.
 
-**AI warn:** upstream rejects unvalidated AI code. Validate vs real CAN before upstream PR.
+**Validate:** All CAN decodes must be confirmed against real captures before flashing.
 
 ## e-Golf bus map
 
-- CAN2 (`m_can2`, FCAN): powertrain — gear, BMS, VIN
+- CAN2 (`m_can2`, FCAN): powertrain — BMS, VIN, range (J533-bridged)
 - CAN3 (`m_can3`, KCAN): convenience — speed, SoC, charge, body, clima
 - Prefix: `xvg` (CLI/cfg/metrics)
 - KCAN/BAP capable: wake · clima start/stop · temp/dur · min charge · profiles · horn/indicator
@@ -84,23 +84,25 @@ clang-format -i vehicle/OVMS.V3/components/vehicle_vwegolf/src/*.{cpp,h}
 
 ## Workflow
 
-Per fix/feat: branch → test → build → OTA flash to-the-module → verify on car → upstream PR. One thing/branch.
+This is a personal fork — no upstream PRs. All changes stay in `origin` (PMKA).
 
 - `master` — tracks upstream, no direct commits
-- `vwegolf` — active dev branch
+- `dev` — main working branch; always stable/tested
+- `fix/*` / `feat/*` — short-lived branches off `dev` for each change
 
-Hooks: `fix/*`/`feat/*` push blocked unless native tests pass. Bypass `--no-verify` emergencies only.
+Per fix/feat:
+1. Branch off `dev`: `git checkout -b fix/description`
+2. Make changes + run native tests: `make -C vehicle/OVMS.V3/components/vehicle_vwegolf/tests test`
+3. Build firmware and OTA flash to module
+4. Verify on car
+5. Merge back: `git checkout dev && git merge --no-ff fix/description`
 
-Upstream PRs: small focused per `PROJECT.md` order. Each: pass native tests · ref RE notes in `…/vehicle_vwegolf/docs/` · EN strings · single tag `v-vwegolf` · NO metric defaults in ctor.
+Hooks: `fix/*`/`feat/*` push blocked unless native tests pass.
 
-## Maintainer review (dexterbg PR #1327)
-
-Violation = PR returned.
+## Code rules
 
 - **State:** no static module-lvl vars — all in class members
 - **Metrics:** never set default in ctor (breaks persistent metrics). Set only on real decode
-- **Cfg:** instance names all lower (case-sens), self-doc, every param in user guide, no unused
-- **Cmds:** CLI ns = cfg prefix (`xvg`), all lower, EN only — no German user-visible
+- **Cfg:** instance names all lower (case-sens)
+- **Cmds:** CLI ns = cfg prefix (`xvg`), all lower
 - **Log:** single tag `v-vwegolf`, dashes not underscores
-- **Stubs:** OK if commented w/ plan. No silent dead code
-- **User guide:** every merged module → `docs/index.rst` w/ HW wiring, J533, all params/cmds
