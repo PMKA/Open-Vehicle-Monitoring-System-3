@@ -82,19 +82,21 @@ void test_gear_0x187_park() {
     printf("\ntest_gear_0x187 (PRNDL)\n");
     auto* v = make_vehicle();
 
+    // 0x187 is now decoded from KCAN (IncomingFrameCan3): J533 bridges it
+    // from FCAN; FCAN filter slot freed for 0x5F5 (range).
     // Gear nibble is byte2 & 0x0F. 2 = Park
     auto f = make_frame(0x187, {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00});
-    v->IncomingFrameCan2(&f);
+    v->IncomingFrameCan3(&f);
     CHECK(StandardMetrics.ms_v_env_gear->AsValue() == 0, "Park → gear 0");
 
     // 3 = Reverse
     f = make_frame(0x187, {0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00});
-    v->IncomingFrameCan2(&f);
+    v->IncomingFrameCan3(&f);
     CHECK(StandardMetrics.ms_v_env_gear->AsValue() == -1, "Reverse → gear -1");
 
     // 5 = Drive
     f = make_frame(0x187, {0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00});
-    v->IncomingFrameCan2(&f);
+    v->IncomingFrameCan3(&f);
     CHECK(StandardMetrics.ms_v_env_gear->AsValue() == 1, "Drive → gear 1");
 
     delete v;

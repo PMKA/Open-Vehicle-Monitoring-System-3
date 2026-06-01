@@ -70,12 +70,16 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         // RXB1 uses mask[1] + filter[2..5] (4 slots). 6 unique IDs fill all slots.
         // 0x569/0x594 are FCAN-only OBC/charge frames — KCAN sleeps during AC
         // charging, so they must be in the hardware filter to reach IncomingFrameCan2.
+        // 0x5F5 (range) is bridged by J533 from the instrument cluster onto FCAN; KCAN
+        // is silent during charging so the FCAN path is the only source of range updates.
+        // 0x187 (gear) is also bridged to KCAN and decoded there via IncomingFrameCan3,
+        // so it does not need a FCAN filter slot.
         // VIN (0x6B4) is decoded from KCAN via IncomingFrameCan3 when the car is awake.
         mcp2515_filter_config_t f = {};
         f.mask[0].u32   = mcp_sid(0x7FF);
         f.mask[1].u32   = mcp_sid(0x7FF);
         f.filter[0].u32 = mcp_sid(0x131);   // SoC (BMS)              -> RXB0
-        f.filter[1].u32 = mcp_sid(0x187);   // gear selector          -> RXB0
+        f.filter[1].u32 = mcp_sid(0x5F5);   // range (J533 bridge)    -> RXB0
         f.filter[2].u32 = mcp_sid(0x191);   // BMS current/voltage    -> RXB1
         f.filter[3].u32 = mcp_sid(0x2AF);   // trip energy            -> RXB1
         f.filter[4].u32 = mcp_sid(0x569);   // OBC AC inlet           -> RXB1
@@ -176,28 +180,17 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
             StandardMetrics.ms_v_bat_energy_used->SetValue(u16 * 10.0f / 3600000.0f);
             break;
         }
-        case 0x187: {
-            // Gear selector position. Nibble at d[2][3:0]: 2=P, 3=R, 4=N, 5=D, 6=B.
-            // OVMS convention: negative=reverse, 0=neutral/park, positive=forward.
-            // drivemode 1 signals B-mode (increased regen).
-            const uint8_t gear = d[2] & 0x0F;
-            if (gear == 2) {
-                StandardMetrics.ms_v_env_gear->SetValue(0);
-                StandardMetrics.ms_v_env_drivemode->SetValue(0);
-            } else if (gear == 3) {
-                StandardMetrics.ms_v_env_gear->SetValue(-1);
-                StandardMetrics.ms_v_env_drivemode->SetValue(0);
-            } else if (gear == 4) {
-                StandardMetrics.ms_v_env_gear->SetValue(0);
-                StandardMetrics.ms_v_env_drivemode->SetValue(0);
-            } else if (gear == 5) {
-                StandardMetrics.ms_v_env_gear->SetValue(1);
-                StandardMetrics.ms_v_env_drivemode->SetValue(0);
-            } else if (gear == 6) {
-                StandardMetrics.ms_v_env_gear->SetValue(1);
-                StandardMetrics.ms_v_env_drivemode->SetValue(1);
-            }
-            ESP_LOGV(TAG, "0x187 gear nibble=%u", gear);
+        case 0x5F5: {
+            // Range estimates bridged by J533 from the instrument cluster onto FCAN.
+            // Decode mirrors IncomingFrameCan3 0x05F5; provides range during AC charging
+            // when KCAN is silent and the KCAN path cannot receive this frame.
+            u16 = ((uint16_t)(d[3] & 0xE0) >> 5) | ((uint16_t)(d[4]) << 3);
+            StandardMetrics.ms_v_bat_range_est->SetValue((float)u16);
+            u16 = (uint16_t)(d[0]) | ((uint16_t)(d[1] & 0x07) << 8);
+            StandardMetrics.ms_v_bat_range_ideal->SetValue((float)u16);
+            ESP_LOGV(TAG, "0x5F5 (FCAN) range_est=%u range_ideal=%u km",
+                     StandardMetrics.ms_v_bat_range_est->AsInt(),
+                     StandardMetrics.ms_v_bat_range_ideal->AsInt());
             break;
         }
         case 0x0569: {
@@ -327,6 +320,31 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             f = d[3] * 0.5f;
             StandardMetrics.ms_v_bat_soc->SetValue(f);
             ESP_LOGV(TAG, "0x0131 soc=%.1f%%", f);
+            break;
+        }
+        case 0x0187: {
+            // Gear selector position. J533 bridges 0x187 from FCAN onto KCAN.
+            // Nibble at d[2][3:0]: 2=P, 3=R, 4=N, 5=D, 6=B.
+            // OVMS convention: negative=reverse, 0=neutral/park, positive=forward.
+            // drivemode 1 signals B-mode (increased regen).
+            const uint8_t gear = d[2] & 0x0F;
+            if (gear == 2) {
+                StandardMetrics.ms_v_env_gear->SetValue(0);
+                StandardMetrics.ms_v_env_drivemode->SetValue(0);
+            } else if (gear == 3) {
+                StandardMetrics.ms_v_env_gear->SetValue(-1);
+                StandardMetrics.ms_v_env_drivemode->SetValue(0);
+            } else if (gear == 4) {
+                StandardMetrics.ms_v_env_gear->SetValue(0);
+                StandardMetrics.ms_v_env_drivemode->SetValue(0);
+            } else if (gear == 5) {
+                StandardMetrics.ms_v_env_gear->SetValue(1);
+                StandardMetrics.ms_v_env_drivemode->SetValue(0);
+            } else if (gear == 6) {
+                StandardMetrics.ms_v_env_gear->SetValue(1);
+                StandardMetrics.ms_v_env_drivemode->SetValue(1);
+            }
+            ESP_LOGV(TAG, "0x0187 gear nibble=%u", gear);
             break;
         }
         case 0x0486: {
