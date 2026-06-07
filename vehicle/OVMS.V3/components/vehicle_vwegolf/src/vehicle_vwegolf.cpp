@@ -225,17 +225,28 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
             StandardMetrics.ms_v_charge_duration_full->SetValue(u16 * 5, Minutes);
 
             // Charge timer enabled when bits [6:5] of d[2] == 0x01.
-            StandardMetrics.ms_v_charge_timermode->SetValue(((d[2] & 0x60) >> 5) == 0x01);
+            bool is_timer = ((d[2] & 0x60) >> 5) == 0x01;
+            StandardMetrics.ms_v_charge_timermode->SetValue(is_timer);
 
             // Charging in progress: bit 5 of d[3].
+            // When timer/scheduled-departure is active and the OBC has paused charging,
+            // use "timerwait" rather than "stopped" — the cable is still in and the
+            // session is not over. Also suppress the NotifyChargeStopped push so the
+            // user does not get a false "charge stopped" notification mid-schedule.
             {
                 bool was_charging = StandardMetrics.ms_v_charge_inprogress->AsBool();
                 bool is_charging = (d[3] & 0x20) != 0;
                 StandardMetrics.ms_v_charge_inprogress->SetValue(is_charging);
-                StandardMetrics.ms_v_charge_state->SetValue(is_charging ? "charging" : "stopped");
+                const char* new_state = is_charging ? "charging" : (is_timer ? "timerwait" : "stopped");
+                StandardMetrics.ms_v_charge_state->SetValue(new_state);
                 if (is_charging != was_charging) {
-                    if (is_charging) NotifyChargeStart();
-                    else NotifyChargeStopped();
+                    if (is_charging) {
+                        NotifyChargeStart();
+                    } else if (!is_timer) {
+                        NotifyChargeStopped();
+                    }
+                    ESP_LOGI(TAG, "0x0594 charge_state=%s (charging=%d timer=%d d[2]=%02x d[3]=%02x)",
+                             new_state, is_charging, is_timer, d[2], d[3]);
                 }
             }
 
