@@ -473,7 +473,13 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             // else the metric pins true from idle broadcasts.
             u16 = ((uint16_t)(d[6] & 0xFC) >> 2) | ((uint16_t)(d[7] & 0x0F) << 6);
             uint8_t remote_mode = ((d[3] & 0xC0) >> 6) | ((d[4] & 0x01) << 2);
-            StandardMetrics.ms_v_env_hvac->SetValue(remote_mode == 2 || remote_mode == 3);
+            if (remote_mode == 2 || remote_mode == 3) {
+                m_clima_run_secs = 0;
+                if (m_hvac_stop_secs >= VWEGOLF_HVAC_STOP_SUPPRESS_SECS)
+                    StandardMetrics.ms_v_env_hvac->SetValue(true);
+            }
+            // False case: don't clear here — hold timer handles expiry so thermostat
+            // cycling doesn't produce false negatives.
             // Raw value ≥ 1020 decodes to ≥ 62.0°C — the ECU broadcasts 0x3FE or 0x3FF
             // as "not available" when sleeping or uninitialized. Discard; valid cabin
             // temperature is well below this range.
@@ -496,7 +502,13 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             // while clima is already running).
             if (p_frame->FIR.B.DLC == 3 && d[0] == 0x49 && d[1] == 0x58) {
                 bool hvac_on = (d[2] == 0x01);
-                StandardMetrics.ms_v_env_hvac->SetValue(hvac_on);
+                if (hvac_on) {
+                    m_clima_run_secs = 0;
+                    StandardMetrics.ms_v_env_hvac->SetValue(true);
+                } else {
+                    m_clima_run_secs = 255;  // expire hold immediately — BAP ACK is authoritative
+                    StandardMetrics.ms_v_env_hvac->SetValue(false);
+                }
                 ESP_LOGI(TAG, "0x17332510 BAP port 0x18: hvac=%s", hvac_on ? "on" : "off");
                 // Arm grace: transaction is done, keep the ring warm briefly then stand down.
                 m_ocu_grace_secs = 0;
@@ -622,6 +634,12 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // whenever a frame arrives, so it measures how long since the last activity.
     if (m_bus_idle_ticks < 254) m_bus_idle_ticks++;
     if (m_oem_ocu_idle_ticks < 254) m_oem_ocu_idle_ticks++;
+    if (m_clima_run_secs < 255) m_clima_run_secs++;
+    if (m_hvac_stop_secs < 255) m_hvac_stop_secs++;
+    if (m_clima_run_secs >= VWEGOLF_HVAC_RUN_HOLD_SECS && StandardMetrics.ms_v_env_hvac->AsBool()) {
+        StandardMetrics.ms_v_env_hvac->SetValue(false);
+        ESP_LOGD(TAG, "HVAC hold expired (%ds): cleared hvac", VWEGOLF_HVAC_RUN_HOLD_SECS);
+    }
 
     bool bus_alive = m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
     bool just_went_idle = (m_bus_idle_ticks == VWEGOLF_BUS_TIMEOUT_SECS);
@@ -699,11 +717,13 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
             ESP_LOGW(TAG, "Deferred clima: bus went idle before settle — aborting");
             m_clima_pending = false;
             StandardMetrics.ms_v_env_hvac->SetValue(!m_clima_pending_enable);
+            m_clima_run_secs = m_clima_pending_enable ? 255 : 0;
         } else if (elapsed_ms >= VWEGOLF_CLIMA_SETTLE_MS) {
             bool enable = m_clima_pending_enable;
             m_clima_pending = false;
             if (SendClimaBapBurst(enable) != Success) {
                 StandardMetrics.ms_v_env_hvac->SetValue(!enable);
+                m_clima_run_secs = enable ? 255 : 0;
             }
         }
     }
@@ -970,9 +990,16 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::SendClimaBapBurst(bool enable
     ESP_LOGI(TAG, "BAP clima %s sent: counter=0x%02X temp=%u°C", enable ? "start" : "stop",
              m_bap_counter, climate_temp);
 
-    // Optimistic update: give the app immediate feedback. 0x05EA will overwrite this
-    // with ground truth once the ECU responds.
+    // Optimistic update: give the app immediate feedback. 0x05EA and BAP ACK will
+    // provide ground truth once the ECU responds.
     StandardMetrics.ms_v_env_hvac->SetValue(enable);
+    if (enable) {
+        m_clima_run_secs = 0;     // hold is live from command send
+        m_hvac_stop_secs = 255;   // expire stop suppress
+    } else {
+        m_clima_run_secs = 255;   // expire hold immediately on stop
+        m_hvac_stop_secs = 0;     // start stop-suppress window
+    }
 
     // Stay in the NM ring after both start and stop. On stop the ECU broadcasts a
     // 0x05→0x00 status transition on BAP port 0x12 a few hundred ms later; dropping

@@ -836,16 +836,12 @@ void test_clima_deferred_burst_saturated_counter() {
     // WakeKcanBus must have reset m_bus_idle_ticks to 0.
     CHECK(v->test_bus_idle_ticks() == 0, "WakeKcanBus resets m_bus_idle_ticks to 0");
 
-    // Set hvac=true as a sentinel. If the abort path fires on the next Ticker1 it
-    // sets hvac=false (SetValue(!enable)). If the fix holds, hvac stays true.
-    StandardMetrics.ms_v_env_hvac->SetValue(true);
-
     // Ticker1 fires with NO incoming ECU frame. Without the fix, m_bus_idle_ticks
-    // was still 254 here → bus_alive=false → deferred burst aborted → hvac=false.
-    // With the fix, counter was reset to 0 → increments to 1 → bus_alive=true → wait.
+    // was still 254 here → bus_alive=false → deferred burst aborted → m_clima_pending=false.
+    // With the fix, counter was reset to 0 → increments to 1 → bus_alive=true → still waiting.
     call_ticker1(v, 255);
-    CHECK(StandardMetrics.ms_v_env_hvac->AsBool(),
-          "Deferred burst NOT aborted by first Ticker1 (hvac sentinel still true)");
+    CHECK(v->test_clima_pending(),
+          "Deferred burst NOT aborted by first Ticker1 (m_clima_pending still true)");
 
     // Advance past settle window — burst must fire and set hvac=true optimistically.
     advance_ms(VWEGOLF_CLIMA_SETTLE_MS);
