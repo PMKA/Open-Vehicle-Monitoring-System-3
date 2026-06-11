@@ -654,38 +654,44 @@ void test_ignition_0x3C0() {
 // ---------------------------------------------------------------------------
 // 0x06B7 park time — 17-bit decode: d[2][7:4]→bits[3:0], d[3]→bits[11:4],
 //                                    d[4][4:0]→bits[16:12], unit seconds.
+// The decode runs and is logged but ms_v_env_parktime is intentionally NOT written:
+// the base class manages that counter (reset to 0 on ignition-on, +1/s while off).
+// Writing ECU seconds into it fights the base class and corrupts the count.
 // ---------------------------------------------------------------------------
 
 void test_parktime_0x6B7() {
     printf("\ntest_parktime_0x6B7\n");
 
     {
-        // 100 s: bits[3:0]=4, bits[11:4]=6, bits[16:12]=0
-        // d[2] upper nibble=4 → d[2]&0xF0=0x40; d[3]=6; d[4]=0
+        // 100 s frame — metric must stay at default (0), not be overwritten.
         auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(0);
         auto f = make_frame(0x6B7, {0x00, 0x00, 0x40, 0x06, 0x00, 0x00, 0x00, 0x82});
         v->IncomingFrameCan3(&f);
-        CHECK(near(StandardMetrics.ms_v_env_parktime->AsFloat(), 100.0f), "Park time 100 s");
+        CHECK(StandardMetrics.ms_v_env_parktime->AsValue() == 0,
+              "Park time 100 s: ms_v_env_parktime not written by 0x06B7");
         delete v;
     }
 
     {
-        // 3600 s (1 h): bits[3:0]=0, bits[11:4]=0xE1(=225), bits[16:12]=0
-        // d[2]&0xF0=0x00; d[3]=0xE1; d[4]=0
+        // 3600 s frame — metric must stay at default (0).
         auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(0);
         auto f = make_frame(0x6B7, {0x00, 0x00, 0x00, 0xE1, 0x00, 0x00, 0x00, 0x82});
         v->IncomingFrameCan3(&f);
-        CHECK(near(StandardMetrics.ms_v_env_parktime->AsFloat(), 3600.0f), "Park time 3600 s (1 h)");
+        CHECK(StandardMetrics.ms_v_env_parktime->AsValue() == 0,
+              "Park time 3600 s (1 h): ms_v_env_parktime not written by 0x06B7");
         delete v;
     }
 
     {
-        // 86400 s (24 h = 0x15180): bits[3:0]=0, bits[11:4]=0x18(=24), bits[16:12]=0x15(=21)
-        // d[2]&0xF0=0x00; d[3]=0x18; d[4]&0x1F=0x15
+        // 86400 s frame — metric must stay at default (0).
         auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(0);
         auto f = make_frame(0x6B7, {0x00, 0x00, 0x00, 0x18, 0x15, 0x00, 0x00, 0x82});
         v->IncomingFrameCan3(&f);
-        CHECK(near(StandardMetrics.ms_v_env_parktime->AsFloat(), 86400.0f), "Park time 86400 s (24 h)");
+        CHECK(StandardMetrics.ms_v_env_parktime->AsValue() == 0,
+              "Park time 86400 s (24 h): ms_v_env_parktime not written by 0x06B7");
         delete v;
     }
 }

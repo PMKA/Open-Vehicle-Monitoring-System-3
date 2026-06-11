@@ -552,10 +552,13 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
 
             // Park time: 17-bit value packed across d[2][7:4], d[3], d[4][4:0], unit seconds.
             // d[2] upper nibble → bits [3:0]; d[3] → bits [11:4]; d[4][4:0] → bits [16:12].
+            // NOTE: do NOT write to ms_v_env_parktime here. The base class manages that
+            // counter (resets to 0 on ignition-on, increments each second when off).
+            // Writing ECU seconds into it fights the base class and corrupts the count.
             u32 = ((uint32_t)(d[2] & 0xF0) >> 4) |   // bits [3:0]
                   ((uint32_t)(d[3]) << 4) |            // bits [11:4]
                   ((uint32_t)(d[4] & 0x1F) << 12);    // bits [16:12]
-            StandardMetrics.ms_v_env_parktime->SetValue(u32);
+            ESP_LOGV(TAG, "0x06B7 park_ecudur=%us", u32);
 
             // Outside temperature (filtered): factor 0.5°C, offset -50°C.
             f = d[7] * 0.5f - 50.0f;
@@ -625,9 +628,18 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // 0x5EA goes silent at ignition-off so the metric freezes at its last value.
     // Clear it when the bus goes idle — unlike charge_inprogress, HVAC cannot
     // be active while KCAN is sleeping.
+    // Also clear v.e.on: 0x03C0 is event-driven and may not deliver the "fully
+    // off" state before KCAN sleeps, leaving ms_v_env_on stuck true. An idle bus
+    // cannot mean the car is on, so force it false here. This lets the base class
+    // start counting park time correctly.
     if (just_went_idle) {
         StandardMetrics.ms_v_env_hvac->SetValue(false);
-        ESP_LOGD(TAG, "KCAN idle: cleared hvac");
+        if (StandardMetrics.ms_v_env_on->AsBool()) {
+            StandardMetrics.ms_v_env_on->SetValue(false);
+            ESP_LOGD(TAG, "KCAN idle: cleared hvac + forced v.e.on false");
+        } else {
+            ESP_LOGD(TAG, "KCAN idle: cleared hvac");
+        }
     }
 
     // Guard: only heartbeat when we've joined the bus and the bus has live traffic.
