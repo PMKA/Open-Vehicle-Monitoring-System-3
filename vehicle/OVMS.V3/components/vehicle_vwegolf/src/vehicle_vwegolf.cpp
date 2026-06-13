@@ -139,8 +139,8 @@ void OvmsVehicleVWeGolf::SetFcanFilter(bool enable) {
         f.filter[1].u32 = mcp_sid(0x187);  // gear selector          -> RXB0
         f.filter[2].u32 = mcp_sid(0x191);  // BMS current/voltage    -> RXB1
         f.filter[3].u32 = mcp_sid(0x2AF);  // trip energy            -> RXB1
-        f.filter[4].u32 = mcp_sid(0x6B4);  // VIN                    -> RXB1
-        f.filter[5].u32 = mcp_sid(0x6B4);  // (duplicate of filter[4] to fill unused slot)
+        f.filter[4].u32 = mcp_sid(0x594);  // OBC charge management  -> RXB1
+        f.filter[5].u32 = mcp_sid(0x569);  // OBC AC voltage/current -> RXB1
     }
     if (static_cast<mcp2515*>(m_can2)->SetAcceptanceFilter(f) != ESP_OK)
         ESP_LOGE(TAG, "FCAN acceptance filter %s failed", enable ? "enable" : "disable");
@@ -171,6 +171,8 @@ OvmsVehicleVWeGolfInit::OvmsVehicleVWeGolfInit() {
 // ---------------------------------------------------------------------------
 
 void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
+    m_fcan_idle_ticks = 0;
+
     uint8_t* d = p_frame->data.u8;
     float f;
     uint16_t u16;
@@ -558,8 +560,8 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             // We assemble all three before committing — a partial VIN is meaningless.
             // Once all three are received the VIN is immutable; further frames are ignored.
             // Note: 0x6B4 was previously decoded from FCAN; it is now decoded here from
-            // KCAN (J533 bridges it when the car is awake). The FCAN hardware filter slots
-            // freed by this move are used for 0x569/0x594 (OBC charge frames).
+            // KCAN (J533 bridges it when the car is awake). The freed FCAN filter slots
+            // are used for 0x594 (OBC charge management).
             uint8_t frame_idx = d[0];
             if (m_vin_parts_received == 0x07) break;
 
@@ -634,6 +636,7 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // whenever a frame arrives, so it measures how long since the last activity.
     if (m_bus_idle_ticks < 254) m_bus_idle_ticks++;
     if (m_oem_ocu_idle_ticks < 254) m_oem_ocu_idle_ticks++;
+    if (m_fcan_idle_ticks < 254) m_fcan_idle_ticks++;
     if (m_clima_run_secs < 255) m_clima_run_secs++;
     if (m_hvac_stop_secs < 255) m_hvac_stop_secs++;
     if (m_clima_run_secs >= VWEGOLF_HVAC_RUN_HOLD_SECS && StandardMetrics.ms_v_env_hvac->AsBool()) {
@@ -643,8 +646,9 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
 
     bool bus_alive = m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
     bool just_went_idle = (m_bus_idle_ticks == VWEGOLF_BUS_TIMEOUT_SECS);
-    ESP_LOGV(TAG, "Ticker1: bus_idle=%u alive=%d ocu=%d", m_bus_idle_ticks, bus_alive,
-             m_ocu_active);
+    bool just_fcan_idle = (m_fcan_idle_ticks == VWEGOLF_BUS_TIMEOUT_SECS);
+    ESP_LOGV(TAG, "Ticker1: bus_idle=%u fcan_idle=%u alive=%d ocu=%d",
+             m_bus_idle_ticks, m_fcan_idle_ticks, bus_alive, m_ocu_active);
 
     // v.e.awake: true whenever KCAN is alive (bus has traffic).
     // Controls server.v3 updatetime selection: awake=60s, idle=600s.
@@ -660,9 +664,9 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     //   2. OEM OCU is present — it owns 0x5A7, our TX would collide on arbitration.
     // Without (2), m_ocu_active stays set across an entire drive cycle whenever the
     // bus never idles, and the next RX frame triggers a heartbeat that collides with
-    // the OEM OCU every time. Do NOT clear metrics — decoders own them; stale-expire
-    // handles freshness. (Clearing charge_inprogress here would falsely show "not
-    // charging" during CCS DC, which keeps KCAN silent while actively charging.)
+    // the OEM OCU every time. Do NOT clear charge metrics here — KCAN is silent during
+    // both AC and DC charging, so KCAN idle is not a reliable "not charging" signal.
+    // Charging state is cleared on FCAN idle instead (see just_fcan_idle block below).
     bool oem_ocu_present = m_oem_ocu_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
 
     if (m_ocu_active) {
@@ -697,6 +701,18 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         } else {
             ESP_LOGD(TAG, "KCAN idle: cleared hvac");
         }
+    }
+
+    // FCAN carries BMS frames (0x131, 0x191) continuously during any active charging
+    // (AC or DC). FCAN going idle means the powertrain bus has gone to sleep, which
+    // cannot happen while charging. Clear charging state as a fallback for the case
+    // where the OBC powers down without sending a final 0x0594 "charging=false" frame.
+    if (just_fcan_idle && StandardMetrics.ms_v_charge_inprogress->AsBool()) {
+        StandardMetrics.ms_v_charge_inprogress->SetValue(false);
+        StandardMetrics.ms_v_charge_state->SetValue("stopped");
+        StandardMetrics.ms_v_charge_current->SetValue(0.0f);
+        StandardMetrics.ms_v_charge_power->SetValue(0.0f);
+        ESP_LOGD(TAG, "FCAN idle: cleared stale charge_inprogress");
     }
 
     // Guard: only heartbeat when we've joined the bus and the bus has live traffic.

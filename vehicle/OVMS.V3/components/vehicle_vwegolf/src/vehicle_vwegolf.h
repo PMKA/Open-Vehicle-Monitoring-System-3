@@ -114,6 +114,13 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // If KCAN is active at boot, IncomingFrameCan3 resets to 0 before Ticker1 fires.
     uint8_t m_bus_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS - 1;
 
+    // Seconds since the last FCAN (can2) frame arrived. Reset to 0 in IncomingFrameCan2,
+    // incremented each second in Ticker1. Initialized to TIMEOUT-1 so the first tick
+    // with no FCAN frames fires just_fcan_idle and clears stale charging metrics retained
+    // from a previous session. FCAN carries BMS frames (0x131, 0x191) continuously during
+    // any active charging (AC or DC), so FCAN idle reliably means "not charging".
+    uint8_t m_fcan_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS - 1;
+
     // Seconds since the last non-zero 0x5A7 from the OEM OCU. While the car is on or
     // just turned off, the OEM OCU sends non-zero 0x5A7 frames that conflict with our
     // all-zeros heartbeat (arbitration loss → bus-off). Must not wake while this is <
@@ -178,8 +185,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
 
 #ifdef VWEGOLF_NATIVE_TEST
  public:
-    uint8_t test_bus_idle_ticks() const { return m_bus_idle_ticks; }
-    bool    test_clima_pending()  const { return m_clima_pending; }
+    uint8_t test_bus_idle_ticks()  const { return m_bus_idle_ticks; }
+    uint8_t test_fcan_idle_ticks() const { return m_fcan_idle_ticks; }
+    bool    test_clima_pending()   const { return m_clima_pending; }
 #endif
 };
 

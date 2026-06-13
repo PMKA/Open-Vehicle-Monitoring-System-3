@@ -745,6 +745,49 @@ void test_kcan_resets_idle_counter() {
 }
 
 // ---------------------------------------------------------------------------
+// FCAN idle clears stale charge_inprogress
+//
+// When the car finishes charging and powers down, the OBC may not send a final
+// 0x0594 frame with the charging bit cleared. Without a fallback, charge_inprogress
+// stays true indefinitely. Ticker1 tracks m_fcan_idle_ticks; when it reaches
+// VWEGOLF_BUS_TIMEOUT_SECS, charge_inprogress and charge_state are cleared.
+// ---------------------------------------------------------------------------
+
+void test_fcan_idle_clears_charge() {
+    printf("\ntest_fcan_idle_clears_charge\n");
+
+    auto* v = make_vehicle();
+
+    // Simulate a charge session: send 0x0594 with charging bit set (d[3] bit 5).
+    auto charge_on = make_frame(0x0594, {0x00, 0x00, 0x00, 0x20, 0x00, 0x10, 0x00, 0x00});
+    v->IncomingFrameCan2(&charge_on);
+    CHECK(StandardMetrics.ms_v_charge_inprogress->AsBool(), "charge_inprogress set by 0x0594");
+
+    // Saturate the FCAN idle counter (simulate FCAN going silent).
+    // Each Ticker1 call increments m_fcan_idle_ticks by 1.
+    for (int i = 0; i < VWEGOLF_BUS_TIMEOUT_SECS; i++) {
+        CHECK(StandardMetrics.ms_v_charge_inprogress->AsBool(),
+              "charge_inprogress still set before FCAN timeout");
+        static_cast<OvmsVehicle*>(v)->Ticker1(i);
+    }
+
+    CHECK(!StandardMetrics.ms_v_charge_inprogress->AsBool(),
+          "FCAN idle: charge_inprogress cleared after timeout");
+    CHECK(std::string(StandardMetrics.ms_v_charge_state->AsString()) == "stopped",
+          "FCAN idle: charge_state set to stopped");
+    CHECK(StandardMetrics.ms_v_charge_current->AsFloat() == 0.0f,
+          "FCAN idle: charge_current zeroed");
+    CHECK(StandardMetrics.ms_v_charge_power->AsFloat() == 0.0f,
+          "FCAN idle: charge_power zeroed");
+
+    // Receiving an FCAN frame must reset the counter.
+    v->IncomingFrameCan2(&charge_on);
+    CHECK(v->test_fcan_idle_ticks() == 0, "IncomingFrameCan2 resets fcan_idle_ticks to 0");
+
+    delete v;
+}
+
+// ---------------------------------------------------------------------------
 // FCAN acceptance filter encoding
 //
 // SetAcceptanceFilter sends bytes u8[3..0] as MCP2515 registers SIDH, SIDL,
@@ -880,6 +923,7 @@ int main() {
     test_parktime_0x6B7();
     test_ambient_temp_0x6B5();
     test_kcan_resets_idle_counter();
+    test_fcan_idle_clears_charge();
     test_fcan_filter_encoding();
     test_clima_deferred_burst_saturated_counter();
     test_crtd_replay();
