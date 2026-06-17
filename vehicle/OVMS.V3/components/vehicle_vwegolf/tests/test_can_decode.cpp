@@ -654,38 +654,44 @@ void test_ignition_0x3C0() {
 // ---------------------------------------------------------------------------
 // 0x06B7 park time — 17-bit decode: d[2][7:4]→bits[3:0], d[3]→bits[11:4],
 //                                    d[4][4:0]→bits[16:12], unit seconds.
+// The decode runs and is logged but ms_v_env_parktime is intentionally NOT written:
+// the base class manages that counter (reset to 0 on ignition-on, +1/s while off).
+// Writing ECU seconds into it fights the base class and corrupts the count.
 // ---------------------------------------------------------------------------
 
 void test_parktime_0x6B7() {
     printf("\ntest_parktime_0x6B7\n");
 
     {
-        // 100 s: bits[3:0]=4, bits[11:4]=6, bits[16:12]=0
-        // d[2] upper nibble=4 → d[2]&0xF0=0x40; d[3]=6; d[4]=0
+        // 100 s frame — metric must stay at default (0), not be overwritten.
         auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(0);
         auto f = make_frame(0x6B7, {0x00, 0x00, 0x40, 0x06, 0x00, 0x00, 0x00, 0x82});
         v->IncomingFrameCan3(&f);
-        CHECK(near(StandardMetrics.ms_v_env_parktime->AsFloat(), 100.0f), "Park time 100 s");
+        CHECK(StandardMetrics.ms_v_env_parktime->AsValue() == 0,
+              "Park time 100 s: ms_v_env_parktime not written by 0x06B7");
         delete v;
     }
 
     {
-        // 3600 s (1 h): bits[3:0]=0, bits[11:4]=0xE1(=225), bits[16:12]=0
-        // d[2]&0xF0=0x00; d[3]=0xE1; d[4]=0
+        // 3600 s frame — metric must stay at default (0).
         auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(0);
         auto f = make_frame(0x6B7, {0x00, 0x00, 0x00, 0xE1, 0x00, 0x00, 0x00, 0x82});
         v->IncomingFrameCan3(&f);
-        CHECK(near(StandardMetrics.ms_v_env_parktime->AsFloat(), 3600.0f), "Park time 3600 s (1 h)");
+        CHECK(StandardMetrics.ms_v_env_parktime->AsValue() == 0,
+              "Park time 3600 s (1 h): ms_v_env_parktime not written by 0x06B7");
         delete v;
     }
 
     {
-        // 86400 s (24 h = 0x15180): bits[3:0]=0, bits[11:4]=0x18(=24), bits[16:12]=0x15(=21)
-        // d[2]&0xF0=0x00; d[3]=0x18; d[4]&0x1F=0x15
+        // 86400 s frame — metric must stay at default (0).
         auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(0);
         auto f = make_frame(0x6B7, {0x00, 0x00, 0x00, 0x18, 0x15, 0x00, 0x00, 0x82});
         v->IncomingFrameCan3(&f);
-        CHECK(near(StandardMetrics.ms_v_env_parktime->AsFloat(), 86400.0f), "Park time 86400 s (24 h)");
+        CHECK(StandardMetrics.ms_v_env_parktime->AsValue() == 0,
+              "Park time 86400 s (24 h): ms_v_env_parktime not written by 0x06B7");
         delete v;
     }
 }
@@ -735,6 +741,49 @@ void test_kcan_resets_idle_counter() {
     v->IncomingFrameCan3(&f);
     CHECK(v->test_bus_idle_ticks() == 0,
           "IncomingFrameCan3 resets idle counter to 0");
+    delete v;
+}
+
+// ---------------------------------------------------------------------------
+// FCAN idle clears stale charge_inprogress
+//
+// When the car finishes charging and powers down, the OBC may not send a final
+// 0x0594 frame with the charging bit cleared. Without a fallback, charge_inprogress
+// stays true indefinitely. Ticker1 tracks m_fcan_idle_ticks; when it reaches
+// VWEGOLF_BUS_TIMEOUT_SECS, charge_inprogress and charge_state are cleared.
+// ---------------------------------------------------------------------------
+
+void test_fcan_idle_clears_charge() {
+    printf("\ntest_fcan_idle_clears_charge\n");
+
+    auto* v = make_vehicle();
+
+    // Simulate a charge session: send 0x0594 with charging bit set (d[3] bit 5).
+    auto charge_on = make_frame(0x0594, {0x00, 0x00, 0x00, 0x20, 0x00, 0x10, 0x00, 0x00});
+    v->IncomingFrameCan2(&charge_on);
+    CHECK(StandardMetrics.ms_v_charge_inprogress->AsBool(), "charge_inprogress set by 0x0594");
+
+    // Saturate the FCAN idle counter (simulate FCAN going silent).
+    // Each Ticker1 call increments m_fcan_idle_ticks by 1.
+    for (int i = 0; i < VWEGOLF_BUS_TIMEOUT_SECS; i++) {
+        CHECK(StandardMetrics.ms_v_charge_inprogress->AsBool(),
+              "charge_inprogress still set before FCAN timeout");
+        static_cast<OvmsVehicle*>(v)->Ticker1(i);
+    }
+
+    CHECK(!StandardMetrics.ms_v_charge_inprogress->AsBool(),
+          "FCAN idle: charge_inprogress cleared after timeout");
+    CHECK(std::string(StandardMetrics.ms_v_charge_state->AsString()) == "stopped",
+          "FCAN idle: charge_state set to stopped");
+    CHECK(StandardMetrics.ms_v_charge_current->AsFloat() == 0.0f,
+          "FCAN idle: charge_current zeroed");
+    CHECK(StandardMetrics.ms_v_charge_power->AsFloat() == 0.0f,
+          "FCAN idle: charge_power zeroed");
+
+    // Receiving an FCAN frame must reset the counter.
+    v->IncomingFrameCan2(&charge_on);
+    CHECK(v->test_fcan_idle_ticks() == 0, "IncomingFrameCan2 resets fcan_idle_ticks to 0");
+
     delete v;
 }
 
@@ -830,16 +879,12 @@ void test_clima_deferred_burst_saturated_counter() {
     // WakeKcanBus must have reset m_bus_idle_ticks to 0.
     CHECK(v->test_bus_idle_ticks() == 0, "WakeKcanBus resets m_bus_idle_ticks to 0");
 
-    // Set hvac=true as a sentinel. If the abort path fires on the next Ticker1 it
-    // sets hvac=false (SetValue(!enable)). If the fix holds, hvac stays true.
-    StandardMetrics.ms_v_env_hvac->SetValue(true);
-
     // Ticker1 fires with NO incoming ECU frame. Without the fix, m_bus_idle_ticks
-    // was still 254 here → bus_alive=false → deferred burst aborted → hvac=false.
-    // With the fix, counter was reset to 0 → increments to 1 → bus_alive=true → wait.
+    // was still 254 here → bus_alive=false → deferred burst aborted → m_clima_pending=false.
+    // With the fix, counter was reset to 0 → increments to 1 → bus_alive=true → still waiting.
     call_ticker1(v, 255);
-    CHECK(StandardMetrics.ms_v_env_hvac->AsBool(),
-          "Deferred burst NOT aborted by first Ticker1 (hvac sentinel still true)");
+    CHECK(v->test_clima_pending(),
+          "Deferred burst NOT aborted by first Ticker1 (m_clima_pending still true)");
 
     // Advance past settle window — burst must fire and set hvac=true optimistically.
     advance_ms(VWEGOLF_CLIMA_SETTLE_MS);
@@ -878,6 +923,7 @@ int main() {
     test_parktime_0x6B7();
     test_ambient_temp_0x6B5();
     test_kcan_resets_idle_counter();
+    test_fcan_idle_clears_charge();
     test_fcan_filter_encoding();
     test_clima_deferred_burst_saturated_counter();
     test_crtd_replay();

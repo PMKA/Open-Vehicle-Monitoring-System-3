@@ -14,14 +14,29 @@ OVMS3 fork, VW e-Golf. ESP32 telemetry/ctrl via CAN. Focus: `vehicle/OVMS.V3/com
 
 **Ext RE:** https://github.com/thomasakarlsen/e-golf-comfort-can — primary KCAN/BAP ref.
 
-**Validate:** All CAN decodes must be confirmed against real captures before flashing.
+**Validate:** All CAN decodes must be confirmed against real captures before flashing. Do not add signal decodes based on spec guesses or AI inference alone — capture first, decode second.
 
 ## e-Golf bus map
 
-- CAN2 (`m_can2`, FCAN): powertrain — BMS, VIN, range (J533-bridged)
-- CAN3 (`m_can3`, KCAN): convenience — speed, SoC, charge, body, clima
+- CAN2 (`m_can2`, FCAN): powertrain — BMS, VIN, range (J533-bridged); OBC charge frames (0x569, 0x594) are **FCAN-native** — KCAN sleeps during AC charging
+- CAN3 (`m_can3`, KCAN): convenience — speed, SoC, charge, body, clima; silent during AC/DC charging
 - Prefix: `xvg` (CLI/cfg/metrics)
 - KCAN/BAP capable: wake · clima start/stop · temp/dur · min charge · profiles · horn/indicator
+
+## FCAN hardware filter — slot map (authoritative)
+
+MCP2515 has 6 filter slots. Current assignment (must be kept in sync with `SetFcanFilter` in `vehicle_vwegolf.cpp`):
+
+| Slot | Buffer | Frame ID | Signal |
+|------|--------|----------|--------|
+| filter[0] | RXB0 | 0x131 | SoC (BMS) |
+| filter[1] | RXB0 | 0x187 | Gear selector |
+| filter[2] | RXB1 | 0x191 | BMS current/voltage |
+| filter[3] | RXB1 | 0x2AF | Trip energy |
+| filter[4] | RXB1 | 0x569 | OBC AC inlet (voltage/current) |
+| filter[5] | RXB1 | 0x594 | OBC charge management (state/timer/type) |
+
+**All 6 slots are used. Any change must update this table and the code together.** Regression risk: a rewrite of `SetFcanFilter` that doesn't preserve slots 4/5 silently kills charging metrics (0x594 dropped → state stuck at "stopped").
 
 ## Frame decode docs
 
@@ -82,22 +97,79 @@ clang-format -i vehicle/OVMS.V3/components/vehicle_vwegolf/src/*.{cpp,h}
 | Cfg instance | all lower | `cc-temp` |
 | CLI subcmd | all lower | `xvg climate` |
 
-## Workflow
+## Branch model
 
 This is a personal fork — no upstream PRs. All changes stay in `origin` (PMKA).
 
-- `master` — tracks upstream, no direct commits
-- `vwegolf-pmka` — main working branch; always stable/tested
-- `fix/*` / `feat/*` — short-lived branches off `vwegolf-pmka` for each change
+```
+master          ← upstream only, never commit here
+vwegolf-pmka    ← stable, always-flashable; only receives --no-ff merges
+  └─ fix/description    one bug, merge within days
+  └─ feat/description   one feature, merge when car-verified
+  └─ pick/description   cherry-picks from sloth, reviewed before merge
+```
 
-Per fix/feat:
-1. Branch off `vwegolf-pmka`: `git checkout -b fix/description`
-2. Make changes + run native tests: `make -C vehicle/OVMS.V3/components/vehicle_vwegolf/tests test`
-3. Build firmware and OTA flash to module
-4. Verify on car
-5. Merge back: `git checkout vwegolf-pmka && git merge --no-ff fix/description`
+**Rules:**
+- Branch off `vwegolf-pmka` tip — never off `master` or mid-branch
+- One logical change per branch — don't stack unrelated fixes
+- Commit work-in-progress daily; don't leave changes floating in the working tree
+- Never commit directly to `vwegolf-pmka` (exceptions: docs/CLAUDE.md only)
+- Never rebase or force-push `vwegolf-pmka`
+- Delete merged branches after merge
+
+**Merge gate** — all three required before merging to `vwegolf-pmka`:
+1. Native tests pass: `make -C vehicle/OVMS.V3/components/vehicle_vwegolf/tests test`
+2. Firmware built and OTA flashed to module
+3. Verified on car (or for code-only/docs changes, step 2 is sufficient)
 
 Hooks: `fix/*`/`feat/*` push blocked unless native tests pass.
+
+## Per-fix workflow
+
+```bash
+git checkout vwegolf-pmka
+git checkout -b fix/short-description       # branch off stable tip
+# ... edit, commit incrementally ...
+make -C vehicle/OVMS.V3/components/vehicle_vwegolf/tests test   # gate
+make -C vehicle/OVMS.V3 -j4                 # build
+# OTA flash + verify on car
+git checkout vwegolf-pmka
+git merge --no-ff fix/short-description
+git branch -d fix/short-description
+git push origin vwegolf-pmka
+```
+
+## Upstream sync
+
+Upstream changes go into `master` only. Cherry-pick into `vwegolf-pmka` selectively:
+
+```bash
+git fetch upstream
+git checkout master && git merge upstream/master
+git log master ^vwegolf-pmka --oneline      # scan for relevant changes
+git cherry-pick <sha>                       # pick into vwegolf-pmka if needed
+```
+
+Do **not** merge `master` into `vwegolf-pmka` — that pulls in all upstream vehicle changes
+and creates unreviewed diffs against our tested state.
+
+## Picking from sloth remote
+
+`sloth` = Andreas's fork (`slothish/ovms3-VWeGolf`). Cherry-pick signal discoveries; never merge whole branches.
+
+```bash
+git fetch sloth
+git log sloth/vwegolf --oneline  # scan for new e-Golf finds
+git show <sha> -- vehicle/OVMS.V3/components/vehicle_vwegolf/src/vehicle_vwegolf.cpp  # review diff
+git cherry-pick <sha>
+```
+
+**Before cherry-picking any commit that touches `vehicle_vwegolf.cpp`:**
+- Check `SetFcanFilter` — verify filter slots 4/5 stay as 0x569/0x594
+- Check `IncomingFrameCan2/3` — verify OBC frames (0x569, 0x594) stay in Can2 handler
+- Run native tests after pick: `make -C vehicle/OVMS.V3/components/vehicle_vwegolf/tests test`
+
+Do not fast-merge his `vwegolf` branch — his workflow targets upstream, his filter slot history has diverged from ours.
 
 ## Code rules
 

@@ -68,6 +68,13 @@ typedef struct PageContext PageContext_t;
 #define VWEGOLF_OCU_ACK_GRACE_SECS 5
 #define VWEGOLF_OCU_SESSION_CAP_SECS 30
 
+// HVAC hold: ms_v_env_hvac stays true this many seconds after the last "running"
+// evidence, bridging thermostat cycling gaps. Stop command expires it immediately.
+#define VWEGOLF_HVAC_RUN_HOLD_SECS 20
+// Stop-suppress: after a stop command, ignore "running" frames for this window to
+// prevent the blower spin-down from falsely flipping the metric back on.
+#define VWEGOLF_HVAC_STOP_SUPPRESS_SECS 10
+
 class OvmsVehicleVWeGolf : public OvmsVehicle {
  public:
     OvmsVehicleVWeGolf();
@@ -92,6 +99,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void SendOcuHeartbeat();
     void SendNmAlive();
     void WakeKcanBus();
+    void SetFcanFilter(bool enable);
     vehicle_command_t SendClimaBapBurst(bool enable);
 
  protected:
@@ -106,10 +114,17 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // If KCAN is active at boot, IncomingFrameCan3 resets to 0 before Ticker1 fires.
     uint8_t m_bus_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS - 1;
 
+    // Seconds since the last FCAN (can2) frame arrived. Reset to 0 in IncomingFrameCan2,
+    // incremented each second in Ticker1. Initialized to TIMEOUT-1 so the first tick
+    // with no FCAN frames fires just_fcan_idle and clears stale charging metrics retained
+    // from a previous session. FCAN carries BMS frames (0x131, 0x191) continuously during
+    // any active charging (AC or DC), so FCAN idle reliably means "not charging".
+    uint8_t m_fcan_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS - 1;
+
     // Seconds since the last non-zero 0x5A7 from the OEM OCU. While the car is on or
     // just turned off, the OEM OCU sends non-zero 0x5A7 frames that conflict with our
-    // all-zeros heartbeat (arbitration loss → bus-off). Must not wake while this is < CLIMA_WAKE_SECS.
-    // Initialized to timeout so cold boot treats the OEM OCU as absent.
+    // all-zeros heartbeat (arbitration loss → bus-off). Must not wake while this is <
+    // CLIMA_WAKE_SECS. Initialized to timeout so cold boot treats the OEM OCU as absent.
     uint8_t m_oem_ocu_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
 
     // OVMS must send the 0x5A7 OCU keepalive while it is an active node.
@@ -147,6 +162,15 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     bool m_clima_pending_enable = false;
     uint32_t m_clima_pending_tick = 0;
 
+    // Seconds since the last "running" evidence from 0x05EA or 0x17332510.
+    // 255 = expired (no evidence seen). Ticker1 clears ms_v_env_hvac once this
+    // reaches VWEGOLF_HVAC_RUN_HOLD_SECS. Stop command sets to 255 immediately.
+    uint8_t m_clima_run_secs = 255;
+    // Seconds since our last stop command. While < VWEGOLF_HVAC_STOP_SUPPRESS_SECS,
+    // "running" evidence from 0x05EA is ignored (blower spin-down suppression).
+    // 255 = expired (no stop sent). Start command sets to 255.
+    uint8_t m_hvac_stop_secs = 255;
+
     bool m_mirror_fold_in_requested = false;
     bool m_horn_requested = false;
     bool m_indicators_requested = false;
@@ -161,7 +185,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
 
 #ifdef VWEGOLF_NATIVE_TEST
  public:
-    uint8_t test_bus_idle_ticks() const { return m_bus_idle_ticks; }
+    uint8_t test_bus_idle_ticks()  const { return m_bus_idle_ticks; }
+    uint8_t test_fcan_idle_ticks() const { return m_fcan_idle_ticks; }
+    bool    test_clima_pending()   const { return m_clima_pending; }
 #endif
 };
 
