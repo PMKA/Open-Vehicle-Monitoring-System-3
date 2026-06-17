@@ -130,13 +130,11 @@ void OvmsVehicleVWeGolf::SetFcanFilter(bool enable) {
                    (static_cast<uint32_t>(sid & 0x7) << 21);
         };
         // MCP2515 has 2 RX buffers: RXB0 uses mask[0] + filter[0..1] (2 slots);
-        // RXB1 uses mask[1] + filter[2..5] (4 slots). We need 5 unique IDs total;
-        // filter[5] duplicates filter[4] (0x6B4) so the unused slot does not
-        // accidentally accept id 0 with the all-don't-care default.
+        // RXB1 uses mask[1] + filter[2..5] (4 slots). All 6 slots used.
         f.mask[0].u32 = mcp_sid(0x7FF);
         f.mask[1].u32 = mcp_sid(0x7FF);
         f.filter[0].u32 = mcp_sid(0x131);  // SoC (BMS)              -> RXB0
-        f.filter[1].u32 = mcp_sid(0x187);  // gear selector          -> RXB0
+        f.filter[1].u32 = mcp_sid(0x5F5);  // range estimate         -> RXB0
         f.filter[2].u32 = mcp_sid(0x191);  // BMS current/voltage    -> RXB1
         f.filter[3].u32 = mcp_sid(0x2AF);  // trip energy            -> RXB1
         f.filter[4].u32 = mcp_sid(0x594);  // OBC charge management  -> RXB1
