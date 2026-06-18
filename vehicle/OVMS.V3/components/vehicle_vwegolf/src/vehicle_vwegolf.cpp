@@ -810,6 +810,20 @@ void OvmsVehicleVWeGolf::WakeKcanBus() {
     m_can3->WriteExtended(0x1B000067, 8, data, pdMS_TO_TICKS(50));
     vTaskDelay(pdMS_TO_TICKS(100));
 
+    // Detect wake failure: if the CAN controller is still in passive or bus-off state
+    // after the settle window (TEC >= 128), no ECU acknowledged our frames -- the bus
+    // is still sleeping.  Flush the residual queued frames with a Reset and return
+    // without claiming the bus is alive.  Ticker1's pending-clima guard will see
+    // !bus_alive and abort the deferred burst instead of queuing 3 more frames into
+    // a jammed controller.
+    CAN_errorstate_t wake_es = m_can3->GetErrorState();
+    if (wake_es >= CAN_errorstate_passive) {
+        ESP_LOGW(TAG, "WakeKcanBus: no ECU ACK (errstate=%s) -- flushing TX queue, aborting wake",
+                 m_can3->GetErrorStateName());
+        m_can3->Reset();
+        return;
+    }
+
     m_ocu_active = true;
     m_ocu_session_secs = 0;
     m_ocu_grace_secs = 255;
@@ -1029,6 +1043,18 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandClimateControl(bool en
     if (m_can3->GetErrorState() == CAN_errorstate_busoff) {
         ESP_LOGW(TAG, "Climate control: KCAN controller in bus-off — aborting");
         return Fail;
+    }
+
+    // For stop: if KCAN is sleeping the HVAC ECU is unreachable. Sending a BAP stop
+    // burst on a sleeping bus fills the TX queue and can jam the controller. Nothing
+    // physical can be running while the bus is silent, so just correct the metric.
+    // Also cancel any deferred start that may be pending from a failed wake attempt.
+    if (!enable && m_bus_idle_ticks >= VWEGOLF_BUS_TIMEOUT_SECS) {
+        ESP_LOGI(TAG, "Climate stop: KCAN sleeping — clearing stale HVAC metric");
+        m_clima_pending = false;
+        StandardMetrics.ms_v_env_hvac->SetValue(false);
+        m_clima_run_secs = 255;
+        return Success;
     }
 
     // Wake the bus only for start, not stop. If clima is running, the ECU is already
