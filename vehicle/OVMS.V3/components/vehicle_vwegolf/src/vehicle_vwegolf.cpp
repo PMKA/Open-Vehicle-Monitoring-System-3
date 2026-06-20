@@ -223,9 +223,9 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
             // Decode mirrors IncomingFrameCan3 0x05F5; provides range during AC charging
             // when KCAN is silent and the KCAN path cannot receive this frame.
             u16 = ((uint16_t)(d[3] & 0xE0) >> 5) | ((uint16_t)(d[4]) << 3);
-            StandardMetrics.ms_v_bat_range_est->SetValue((float)u16);
+            if (u16 < 0x7FE) StandardMetrics.ms_v_bat_range_est->SetValue((float)u16);
             u16 = (uint16_t)(d[0]) | ((uint16_t)(d[1] & 0x07) << 8);
-            StandardMetrics.ms_v_bat_range_ideal->SetValue((float)u16);
+            if (u16 < 0x7FE) StandardMetrics.ms_v_bat_range_ideal->SetValue((float)u16);
             ESP_LOGV(TAG, "0x5F5 (FCAN) range_est=%u range_ideal=%u km",
                      StandardMetrics.ms_v_bat_range_est->AsInt(),
                      StandardMetrics.ms_v_bat_range_ideal->AsInt());
@@ -332,6 +332,7 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
 
 void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
     m_bus_idle_ticks = 0;
+    m_kcan_ever_active = true;
 
     // Send OCU keepalive at ~5Hz while active. VW OSEK NM requires keepalives at
     // ~200ms intervals; Ticker1 alone (1Hz) is too slow for the ECU to stay in network.
@@ -518,12 +519,13 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
         case 0x05F5: {
             // Range estimates from the instrument cluster.
             // Estimated range (displayed on dash): 11-bit, factor 1 km.
+            // 0x7FE/0x7FF are VW "not available" sentinels — skip to avoid spikes.
             u16 = ((uint16_t)(d[3] & 0xE0) >> 5) | ((uint16_t)(d[4]) << 3);
-            StandardMetrics.ms_v_bat_range_est->SetValue((float)u16);
+            if (u16 < 0x7FE) StandardMetrics.ms_v_bat_range_est->SetValue((float)u16);
 
             // Ideal range (BMS model lower bound, typically lower than estimated).
             u16 = (uint16_t)(d[0]) | ((uint16_t)(d[1] & 0x07) << 8);
-            StandardMetrics.ms_v_bat_range_ideal->SetValue((float)u16);
+            if (u16 < 0x7FE) StandardMetrics.ms_v_bat_range_ideal->SetValue((float)u16);
 
             ESP_LOGV(TAG, "0x05F5 range_est=%u range_ideal=%u km",
                      StandardMetrics.ms_v_bat_range_est->AsInt(),
@@ -701,6 +703,27 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         }
     }
 
+    // CAN3 stuck-state recovery: after an OTA reboot the TWAI driver can initialise
+    // without receiving frames (Interrupts=0, no error state — confirmed 2026-06-19).
+    // Condition: KCAN has never received a frame this session, FCAN is alive (something
+    // is happening on the powertrain bus), and the car is not charging (during AC/DC
+    // charging KCAN legitimately sleeps so the condition must not trigger there).
+    // After 2 minutes in this state, restart the CAN3 controller.  If the bus is
+    // genuinely absent the restart is harmless; if it was stuck, frames resume.
+    if (!m_kcan_ever_active &&
+        m_fcan_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS &&
+        !StandardMetrics.ms_v_charge_inprogress->AsBool()) {
+        if (++m_kcan_stuck_secs == 120) {
+            ESP_LOGW(TAG, "CAN3: KCAN never active with FCAN alive for 120s (not charging) "
+                          "— restarting CAN3 controller");
+            m_can3->Stop();
+            m_can3->Start(CAN_MODE_ACTIVE, CAN_SPEED_500KBPS);
+            m_kcan_stuck_secs = 0;
+        }
+    } else {
+        m_kcan_stuck_secs = 0;
+    }
+
     // FCAN carries BMS frames (0x131, 0x191) continuously during any active charging
     // (AC or DC). FCAN going idle means the powertrain bus has gone to sleep, which
     // cannot happen while charging. Clear charging state as a fallback for the case
@@ -747,12 +770,20 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
 // Vehicle commands
 // ---------------------------------------------------------------------------
 
+struct UdsLockParams { OvmsVehicleVWeGolf* v; bool lock; };
+
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandLock(const char* pin) {
     if (!PinCheck(pin)) {
         ESP_LOGW(TAG, "CommandLock: PIN check failed");
         return Fail;
     }
-    m_lock_requested = true;
+    if (m_uds_task != nullptr) {
+        ESP_LOGW(TAG, "CommandLock: UDS task already running");
+        return Fail;
+    }
+    if (m_bus_idle_ticks >= VWEGOLF_BUS_TIMEOUT_SECS) WakeKcanBus();
+    UdsLockParams* p = new UdsLockParams{this, true};
+    xTaskCreate(UdsLockUnlockTask, "uds_lock", 4096, p, 5, &m_uds_task);
     return Success;
 }
 
@@ -761,7 +792,13 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandUnlock(const char* pin
         ESP_LOGW(TAG, "CommandUnlock: PIN check failed");
         return Fail;
     }
-    m_unlock_requested = true;
+    if (m_uds_task != nullptr) {
+        ESP_LOGW(TAG, "CommandUnlock: UDS task already running");
+        return Fail;
+    }
+    if (m_bus_idle_ticks >= VWEGOLF_BUS_TIMEOUT_SECS) WakeKcanBus();
+    UdsLockParams* p = new UdsLockParams{this, false};
+    xTaskCreate(UdsLockUnlockTask, "uds_unlock", 4096, p, 5, &m_uds_task);
     return Success;
 }
 
@@ -833,6 +870,46 @@ void OvmsVehicleVWeGolf::WakeKcanBus() {
     m_bus_idle_ticks = 0;
 }
 
+
+void OvmsVehicleVWeGolf::UdsLockUnlockTask(void* pvParameters) {
+    UdsLockParams* p = static_cast<UdsLockParams*>(pvParameters);
+    p->v->RunUdsLockUnlock(p->lock);
+    p->v->m_uds_task = nullptr;
+    delete p;
+    vTaskDelete(nullptr);
+}
+
+void OvmsVehicleVWeGolf::RunUdsLockUnlock(bool lock) {
+    static const uint8_t pre[]      = {0x2F, 0x09, 0x46, 0x00};
+    static const uint8_t lock_p[]   = {0x2F, 0x09, 0x46, 0x03, 0xFF, 0x7F, 0x00, 0x01};
+    static const uint8_t unlock_p[] = {0x2F, 0x09, 0x46, 0x03, 0xFF, 0x7F, 0x00, 0x00};
+    static const uint8_t post[]     = {0x2F, 0x09, 0x46, 0x02};
+
+    std::string response;
+
+    int rc = PollSingleRequest(m_can3, 0x70E, 0x778,
+        std::string(reinterpret_cast<const char*>(pre), sizeof(pre)), response, 2000);
+    if (rc != POLLSINGLE_OK) {
+        ESP_LOGW(TAG, "UDS %s: precondition failed rc=%d", lock ? "lock" : "unlock", rc);
+        return;
+    }
+
+    const uint8_t* payload = lock ? lock_p : unlock_p;
+    size_t plen = lock ? sizeof(lock_p) : sizeof(unlock_p);
+    rc = PollSingleRequest(m_can3, 0x70E, 0x778,
+        std::string(reinterpret_cast<const char*>(payload), plen), response, 2000);
+    if (rc != POLLSINGLE_OK) {
+        ESP_LOGW(TAG, "UDS %s: command failed rc=%d", lock ? "lock" : "unlock", rc);
+    } else {
+        ESP_LOGI(TAG, "UDS %s: OK", lock ? "lock" : "unlock");
+        StandardMetrics.ms_v_env_locked->SetValue(lock);
+    }
+
+    PollSingleRequest(m_can3, 0x70E, 0x778,
+        std::string(reinterpret_cast<const char*>(post), sizeof(post)), response, 2000);
+}
+
+
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandWakeup() {
     if (m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) {
         ESP_LOGI(TAG, "Wakeup: KCAN already active");
@@ -887,25 +964,6 @@ void OvmsVehicleVWeGolf::SendOcuHeartbeat() {
         ESP_LOGI(TAG, "Horn");
     }
 
-    // Door Lock //TODO there must be some vehicle specific identification send together with this
-    // signal so not working OOB
-    if (m_lock_requested >= 1) {
-        tmp_u8 = 1;
-        data[6] = (((uint8_t)tmp_u8) << 1) & 0x2;
-        m_lock_requested = false;
-        ESP_LOGI(TAG, "DoorLock");
-    }
-
-    // Door Unlock //TODO there must be some vehicle specific identification send together with this
-    // signal so not working OOB
-    if (m_unlock_requested) {
-        tmp_u8 = 1;
-        data[6] = (((uint8_t)tmp_u8) << 2) & 0x4;
-        m_unlock_requested = false;
-        ESP_LOGI(TAG, "DoorUnlock");
-    }
-
-    // Hazard lights
     if (m_indicators_requested) {
         tmp_u8 = 1;
         data[6] = (((uint8_t)tmp_u8) << 3) & 0x8;
