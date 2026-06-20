@@ -62,6 +62,8 @@ struct canbus {
     const char* GetErrorStateName() { return "error"; }
     CAN_errorstate_t GetErrorState() { return CAN_errorstate_none; }
     esp_err_t Reset() { return ESP_OK; }
+    esp_err_t Stop() { return ESP_OK; }
+    esp_err_t Start(CAN_mode_t, CAN_speed_t) { return ESP_OK; }
 };
 
 // 'Minutes' is used as a unit tag in some metric SetValue calls
