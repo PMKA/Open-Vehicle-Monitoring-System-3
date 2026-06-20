@@ -99,6 +99,8 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void SendOcuHeartbeat();
     void SendNmAlive();
     void WakeKcanBus();
+    void RunUdsLockUnlock(bool lock);
+    static void UdsLockUnlockTask(void* pvParameters);
     void SetFcanFilter(bool enable);
     vehicle_command_t SendClimaBapBurst(bool enable);
 
@@ -120,6 +122,12 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // from a previous session. FCAN carries BMS frames (0x131, 0x191) continuously during
     // any active charging (AC or DC), so FCAN idle reliably means "not charging".
     uint8_t m_fcan_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS - 1;
+
+    // CAN3 stuck-state recovery: after an OTA reboot the TWAI driver can initialise
+    // without receiving any frames (0 interrupts, no error state).  Detected when FCAN
+    // is alive but KCAN has never produced a frame since boot and the car is not charging.
+    bool    m_kcan_ever_active = false;  // set true on first IncomingFrameCan3 call
+    uint8_t m_kcan_stuck_secs  = 0;     // consecutive seconds in the stuck condition
 
     // Seconds since the last non-zero 0x5A7 from the OEM OCU. While the car is on or
     // just turned off, the OEM OCU sends non-zero 0x5A7 frames that conflict with our
@@ -175,8 +183,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     bool m_horn_requested = false;
     bool m_indicators_requested = false;
     bool m_panic_requested = false;
-    bool m_unlock_requested = false;
-    bool m_lock_requested = false;
+    TaskHandle_t m_uds_task = nullptr;
 
     // VIN assembly state. Frame 0x6B4 carries the 17-char VIN split across three frames
     // identified by data[0]. We collect all three before committing to the metric.

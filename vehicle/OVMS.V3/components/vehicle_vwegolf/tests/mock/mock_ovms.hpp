@@ -28,6 +28,10 @@ inline TickType_t pdMS_TO_TICKS(uint32_t ms) { return ms; }
 extern uint32_t g_tick_count;
 inline TickType_t xTaskGetTickCount() { return g_tick_count; }
 static constexpr uint32_t portTICK_PERIOD_MS = 1;
+typedef void* TaskHandle_t;
+typedef int BaseType_t;
+inline BaseType_t xTaskCreate(void(*)(void*), const char*, uint32_t, void*, int, TaskHandle_t* h) { if(h) *h=(void*)1; return 1; }
+inline void vTaskDelete(TaskHandle_t) {}
 
 // ---------------------------------------------------------------------------
 // CAN types
@@ -55,8 +59,11 @@ struct canbus {
     uint8_t m_busnumber = 0;
     esp_err_t WriteStandard(uint32_t /*id*/, uint8_t /*len*/, uint8_t* /*data*/, int /*wait*/ = 0) { return 0; }
     esp_err_t WriteExtended(uint32_t /*id*/, uint8_t /*len*/, uint8_t* /*data*/, int /*wait*/ = 0) { return 0; }
+    const char* GetErrorStateName() { return "error"; }
     CAN_errorstate_t GetErrorState() { return CAN_errorstate_none; }
     esp_err_t Reset() { return ESP_OK; }
+    esp_err_t Stop() { return ESP_OK; }
+    esp_err_t Start(CAN_mode_t, CAN_speed_t) { return ESP_OK; }
 };
 
 // 'Minutes' is used as a unit tag in some metric SetValue calls
@@ -280,6 +287,8 @@ struct OvmsVehicle {
     void NotifyChargeStart() {}
     void NotifyChargeStopped() {}
 
+    #define POLLSINGLE_OK 0
+    int PollSingleRequest(canbus*, uint32_t, uint32_t, std::string, std::string&, int) { return POLLSINGLE_OK; }
     virtual vehicle_command_t CommandLock(const char*)   { return NotImplemented; }
     virtual vehicle_command_t CommandUnlock(const char*) { return NotImplemented; }
     virtual vehicle_command_t CommandWakeup()                 { return NotImplemented; }

@@ -30,11 +30,11 @@ MCP2515 has 6 filter slots. Current assignment (must be kept in sync with `SetFc
 | Slot | Buffer | Frame ID | Signal |
 |------|--------|----------|--------|
 | filter[0] | RXB0 | 0x131 | SoC (BMS) |
-| filter[1] | RXB0 | 0x187 | Gear selector |
+| filter[1] | RXB0 | 0x5F5 | Range estimate (needed on FCAN during charging when KCAN silent) |
 | filter[2] | RXB1 | 0x191 | BMS current/voltage |
 | filter[3] | RXB1 | 0x2AF | Trip energy |
-| filter[4] | RXB1 | 0x569 | OBC AC inlet (voltage/current) |
-| filter[5] | RXB1 | 0x594 | OBC charge management (state/timer/type) |
+| filter[4] | RXB1 | 0x594 | OBC charge management (state/timer/type) |
+| filter[5] | RXB1 | 0x569 | OBC AC inlet (voltage/current) |
 
 **All 6 slots are used. Any change must update this table and the code together.** Regression risk: a rewrite of `SetFcanFilter` that doesn't preserve slots 4/5 silently kills charging metrics (0x594 dropped → state stuck at "stopped").
 
